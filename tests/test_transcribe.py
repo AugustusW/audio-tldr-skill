@@ -676,9 +676,64 @@ def test_resolve_model_default_turbo(monkeypatch):
 
 
 def test_resolve_model_short_name_maps_per_backend(monkeypatch):
+    # mlx-community/whisper-small does not exist (HF returns 401); the mlx build is
+    # whisper-small-mlx. The old assertion pinned the broken prefix-only mapping.
     monkeypatch.delenv("AUDIO_TLDR_MODEL", raising=False)
-    assert transcribe.resolve_model("mlx-whisper", "small") == "mlx-community/whisper-small"
+    assert transcribe.resolve_model("mlx-whisper", "small") == "mlx-community/whisper-small-mlx"
     assert transcribe.resolve_model("faster-whisper", "small") == "small"
+
+
+@pytest.mark.parametrize("name,repo", [
+    ("tiny", "mlx-community/whisper-tiny"),            # unchanged: worked before
+    ("base", "mlx-community/whisper-base-mlx"),
+    ("small", "mlx-community/whisper-small-mlx"),
+    ("medium", "mlx-community/whisper-medium"),        # unchanged: HF redirects it
+    ("large-v2", "mlx-community/whisper-large-v2-mlx"),
+    ("large-v3", "mlx-community/whisper-large-v3-mlx"),
+    ("large-v3-turbo", "mlx-community/whisper-large-v3-turbo"),
+    ("large-v3-turbo-q4", "mlx-community/whisper-large-v3-turbo-q4"),
+    ("Large-V3", "mlx-community/whisper-large-v3-mlx"),
+    ("whisper-small", "mlx-community/whisper-small-mlx"),
+])
+def test_resolve_model_mlx_short_names_map_to_real_repos(monkeypatch, name, repo):
+    monkeypatch.delenv("AUDIO_TLDR_MODEL", raising=False)
+    assert transcribe.resolve_model("mlx-whisper", name) == repo
+
+
+@pytest.mark.parametrize("name", ["small-mlx", "large-v3-turbo-8bit", "base.en-mlx"])
+def test_resolve_model_mlx_unlisted_names_keep_the_prefix_rule(monkeypatch, name):
+    """Names outside MLX_MODELS resolve as they always did, so mlx-community variants that
+    people already use (often as the workaround for the 401) keep working."""
+    monkeypatch.delenv("AUDIO_TLDR_MODEL", raising=False)
+    assert transcribe.resolve_model("mlx-whisper", name) == f"mlx-community/whisper-{name}"
+
+
+def test_resolve_model_unknown_short_name_passes_through_on_other_backends(monkeypatch):
+    # faster-whisper / openai-whisper validate names themselves; keep passing them through
+    monkeypatch.delenv("AUDIO_TLDR_MODEL", raising=False)
+    assert transcribe.resolve_model("faster-whisper", "distil-large-v3") == "distil-large-v3"
+
+
+def test_every_mlx_mapping_exists_on_huggingface():
+    """Run by hand when MLX_MODELS changes: AUDIO_TLDR_NETWORK_TESTS=1 pytest -k huggingface.
+    Skipped otherwise (CI has no reason to depend on Hugging Face being up)."""
+    import os
+    import urllib.error
+    import urllib.request
+    if os.environ.get("AUDIO_TLDR_NETWORK_TESTS") != "1":
+        pytest.skip("set AUDIO_TLDR_NETWORK_TESTS=1 to check Hugging Face")
+    missing = []
+    for name, repo in transcribe.MLX_MODELS.items():
+        req = urllib.request.Request(f"https://huggingface.co/api/models/{repo}",
+                                     headers={"User-Agent": "audio-tldr-test"})
+        try:
+            # urlopen follows the 307 HF sends for renamed repos (whisper-medium)
+            with urllib.request.urlopen(req, timeout=15) as r:
+                if r.status != 200:
+                    missing.append(f"{name} -> {repo} (HTTP {r.status})")
+        except urllib.error.HTTPError as err:
+            missing.append(f"{name} -> {repo} (HTTP {err.code})")
+    assert not missing, "; ".join(missing)
 
 
 def test_resolve_model_whisper_prefix_normalized(monkeypatch):

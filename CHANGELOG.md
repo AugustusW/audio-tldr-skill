@@ -4,6 +4,18 @@ All notable changes to this project are documented here. **Every release bumps `
 `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` (kept identical) and adds an
 entry below.**
 
+## [Unreleased]
+
+### Fixed
+
+- **`--model` short names on mlx-whisper.** Bare names were turned into
+  `mlx-community/whisper-<name>`, but `base`, `small`, `large-v2` and `large-v3` do not exist
+  under that name (Hugging Face returns 401). Those four now map to the `-mlx` repos that exist.
+  The lookup ignores case, so `Small` or `Large-V3` now resolve too (they used to produce a
+  mixed-case repo name). Every other name resolves as before: `tiny`, `medium`, `large-v3-turbo`
+  and `large-v3-turbo-q4`, variants such as `small-mlx` or `large-v3-turbo-8bit`, full HF repo
+  paths, and every name on the other backends.
+
 ## [1.0.0] - 2026-10-11
 
 1.0 is the first release with a compatibility promise: what lives on your disk (the transcript

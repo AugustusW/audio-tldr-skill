@@ -1294,14 +1294,35 @@ class ModelAliasError(Exception):
     """A model alias was requested on a backend with no known conversion."""
 
 
+# Bare whisper names -> an mlx-community repo that exists. The naming is inconsistent:
+# mlx-community/whisper-base, -small, -large-v2 and -large-v3 do not exist (HF returns 401),
+# so the "prefix mlx-community/whisper-" rule broke those four standard names. Names that
+# already worked under that rule resolve exactly as before: tiny, medium (HF redirects it to
+# the 4-bit whisper-medium-mlx-4bit), large-v3-turbo and large-v3-turbo-q4. Any name not
+# listed here still gets the prefix, as before, so variants like small-mlx or
+# large-v3-turbo-8bit keep working. Checked against the Hugging Face API on 2026-12-04
+# (tests/test_transcribe.py::test_every_mlx_mapping_exists_on_huggingface).
+MLX_MODELS = {
+    "tiny": "mlx-community/whisper-tiny",
+    "base": "mlx-community/whisper-base-mlx",
+    "small": "mlx-community/whisper-small-mlx",
+    "medium": "mlx-community/whisper-medium",
+    "large-v2": "mlx-community/whisper-large-v2-mlx",
+    "large-v3": "mlx-community/whisper-large-v3-mlx",
+    "large-v3-turbo": "mlx-community/whisper-large-v3-turbo",
+    "large-v3-turbo-q4": "mlx-community/whisper-large-v3-turbo-q4",
+}
+
+
 def resolve_model(backend: str, cli_model):
     """Pick the whisper model: --model > AUDIO_TLDR_MODEL env > large-v3-turbo.
     Accepts canonical names (large-v3-turbo), whisper-prefixed names
     (whisper-large-v3-turbo), a known alias from MODEL_ALIASES
     (case-insensitive, e.g. breeze-asr-25), or a full HF repo path (kept
-    as-is). mlx needs a repo path, so bare names get the mlx-community/whisper-
-    prefix; the other backends take canonical names directly. whisper-cpp
-    ignores this entirely (its model is the AUDIO_TLDR_WHISPER_CPP_MODEL file).
+    as-is). mlx needs a repo path, so bare names are looked up in MLX_MODELS
+    (case-insensitive) and anything else gets the mlx-community/whisper- prefix;
+    the other backends take canonical names directly. whisper-cpp ignores this
+    entirely (its model is the AUDIO_TLDR_WHISPER_CPP_MODEL file).
     Raises ModelAliasError when an alias has no conversion for `backend`."""
     name = cli_model or os.environ.get("AUDIO_TLDR_MODEL") or DEFAULT_MODEL
     alias = MODEL_ALIASES.get(name.lower())
@@ -1319,7 +1340,7 @@ def resolve_model(backend: str, cli_model):
     if name.startswith("whisper-"):
         name = name[len("whisper-"):]
     if backend == "mlx-whisper":
-        return f"mlx-community/whisper-{name}"
+        return MLX_MODELS.get(name.lower()) or f"mlx-community/whisper-{name}"
     return name
 
 INSTALL_GUIDE = """No whisper backend found. Install ONE of:
