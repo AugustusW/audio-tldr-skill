@@ -1,6 +1,6 @@
 {
   "name": "audio-tldr",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Summarize videos, audio files, and podcasts into key takeaways with local, cached transcription.",
   "author": { "name": "AugustusW", "url": "https://github.com/AugustusW" },
   "license": "MIT",

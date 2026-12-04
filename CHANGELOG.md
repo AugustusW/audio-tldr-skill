@@ -4,7 +4,7 @@ All notable changes to this project are documented here. **Every release bumps `
 `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` (kept identical) and adds an
 entry below.**
 
-## [Unreleased]
+## [1.0.1] - 2026-12-04
 
 ### Fixed
 
