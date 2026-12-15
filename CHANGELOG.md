@@ -4,7 +4,7 @@ All notable changes to this project are documented here. **Every release bumps `
 `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` (kept identical) and adds an
 entry below.**
 
-## [Unreleased]
+## [1.1.0] - 2026-12-15
 
 First-run fixes from an install on a CPU-only Linux VM (Muse).
 
