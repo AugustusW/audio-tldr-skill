@@ -96,8 +96,10 @@ The script prints one JSON line: `{transcript_path, title, duration, language, b
 - `2` download/backend runtime error, or a `--format srt`/`vtt` request that couldn't be
   fulfilled (see above) → show the stderr message to the user (it contains the fix, e.g.
   installing yt-dlp/ffmpeg, or re-running with `--force`).
-- `3` no whisper backend installed → run `--doctor` FIRST and show its findings before suggesting
-  any install. The script already auto-probes other interpreters, so a real exit 3 means no
+- `3` no whisper backend installed, or one is installed but a dependency version breaks it (the
+  stderr then names the fix, e.g. faster-whisper with av 19 → `-m pip install "av<19"`) → run
+  `--doctor` FIRST and show its findings (`warnings` lists known problems with their fix) before
+  suggesting any install. The script already auto-probes other interpreters, so a real exit 3 means no
   probed Python has a backend. Never recommend reinstalling a backend `--doctor` shows as present.
   **Installing anything (pip/brew/winget — backends, yt-dlp, ffmpeg, opencc) always requires the
   user's explicit consent first**: present what would be installed and wait for a yes. Never run
@@ -109,7 +111,13 @@ fine — the sandbox is blocking GPU access. Do NOT suggest reinstalling anythin
 approval to run the transcription command outside the sandbox per your platform's approval
 flow, then re-run the same command.
 
-Long sources take time (roughly 0.1–0.5× realtime depending on backend). If the source is over an hour, warn the user it may take a few minutes.
+Long sources take time, and how long depends far more on the machine than on the source: a GPU
+or Apple Silicon is much faster than realtime, a small CPU-only VM can be slower than realtime.
+Before the first transcription on a machine you have not used yet, run `--doctor` once: when its
+`warnings` include the CPU-only note, tell the user transcription will be slow with the default
+model and offer `--model small` (faster, mishears more names — Phase 1.8 correction helps);
+the user decides. The script also prints that note on stderr when it starts on such a machine
+without `--model`.
 
 ## Phase 1.5 — Frames (opt-in)
 
@@ -144,7 +152,10 @@ download/ffmpeg error — show the stderr message to the user.
 **Embedding frames in a digest:**
 - `md` output: copy the wanted frames into `<output_dir>/<title-slug>-<YYYYMMDD>-frames/`
   and reference them with relative paths (`![](<slug>-frames/001-0000m32s.jpg)`) — never
-  link into the cache directory.
+  link into the cache directory. Relative images only show where the viewer opens the whole
+  folder; a chat app, a phone or a file preview usually shows the `.md` alone with broken
+  images. When the digest is delivered into such a viewer (or you can't tell), produce `html`
+  for any digest with frames and say why.
 - `html` output: inline the images as base64 data URIs (the self-contained rule applies).
   Above ~30 frames the file gets large — prefer `md` and say so.
 - Optional visual pass: on platforms with vision, you may view the extracted frames and

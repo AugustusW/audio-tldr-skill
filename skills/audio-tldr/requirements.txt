@@ -1,0 +1,9 @@
+# A working set for the faster-whisper backend (Linux, Windows, Intel Mac, CPU-only VMs).
+# On Apple Silicon install mlx-whisper instead: it is faster there and detected first.
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
+faster-whisper
+av<19            # faster-whisper 1.2.1 and earlier fail with av 19 (metadata_errors)
+yt-dlp
+opencc-python-reimplemented
+pypinyin         # transcript correction, Chinese
+jellyfish        # transcript correction, English

@@ -115,18 +115,23 @@ The media pipeline — download, transcription, cache — runs entirely on your 
 | `yt-dlp` | download audio from URLs | `pip install yt-dlp` or `brew install yt-dlp` |
 | `ffmpeg` | audio extraction/conversion | `brew install ffmpeg` / `apt install ffmpeg` |
 | **One** whisper backend | speech-to-text | table below |
-| `pypinyin`, `jellyfish` (optional) | sound check for transcript correction | `pip install pypinyin jellyfish`, into the Python that has your whisper backend |
+| `pypinyin`, `jellyfish` (recommended for Chinese) | sound check for transcript correction; without them correction is skipped | `pip install pypinyin jellyfish`, into the Python that has your whisper backend |
 
 Whisper backends, in the order the skill auto-detects them:
 
 | Backend | Best for | Install | Default model |
 |---|---|---|---|
 | [mlx-whisper](https://pypi.org/project/mlx-whisper/) | Apple Silicon (fastest) | `pip install mlx-whisper` | `large-v3-turbo` |
-| [faster-whisper](https://pypi.org/project/faster-whisper/) | Cross-platform GPU/CPU | `pip install faster-whisper` | `large-v3-turbo` |
+| [faster-whisper](https://pypi.org/project/faster-whisper/) | Cross-platform GPU/CPU | `pip install faster-whisper "av<19"` | `large-v3-turbo` |
 | [whisper.cpp](https://github.com/ggerganov/whisper.cpp) | CPU, no Python deps | `brew install whisper-cpp` + set `AUDIO_TLDR_WHISPER_CPP_MODEL` | (your model file) |
 | [openai-whisper](https://pypi.org/project/openai-whisper/) | Original CLI | `pip install openai-whisper` | `large-v3-turbo` |
 
 Local files don't need `yt-dlp` — only a whisper backend.
+
+`av<19`: faster-whisper 1.2.1 and earlier fail on every file with av 19 (`TypeError ...
+'metadata_errors'`). `--doctor` reports the installed versions and warns about this pair, and a
+transcription that hits it exits `3` with the fix. [`skills/audio-tldr/requirements.txt`](./skills/audio-tldr/requirements.txt)
+lists a working set for faster-whisper (on Apple Silicon install `mlx-whisper` instead).
 
 For URL sources, make sure you have the right to download and process the content, and comply
 with the source site's terms and your local copyright law.
@@ -135,7 +140,9 @@ with the source site's terms and your local copyright law.
 
 The default is `large-v3-turbo` on every backend (whisper.cpp excepted — its model is the
 `AUDIO_TLDR_WHISPER_CPP_MODEL` file). On CPU-only machines this favors quality over speed —
-drop to `small` if transcription is too slow. Override per run with `--model`, or persistently
+drop to `small` if transcription is too slow. `--doctor` reports `hardware` and, on a CPU-only
+machine (no CUDA device, not Apple Silicon), a warning that suggests `small`; a run there without
+`--model` prints the same note. Override per run with `--model`, or persistently
 with `AUDIO_TLDR_MODEL` (the flag wins). Bare names are mapped per backend (on mlx, the standard names map to the `mlx-community`
 conversion that exists — `medium` resolves to a 4-bit one — and other names get the
 `mlx-community/whisper-` prefix; a full HF repo path is used as-is; named aliases map to the
@@ -190,6 +197,29 @@ Simplified characters. A segment already written in Traditional is passed throug
 untouched, so words that are valid in both scripts (干, 里, 吃) and phrases the
 localization table would otherwise rewrite (文件 as "document") keep what the speaker
 said.
+
+### CPU-only Linux VMs (e.g. Muse)
+
+Agents that run in a small cloud VM, such as Muse, have no GPU. A first install on Muse
+(1.5 vCPU, 6 GB RAM, Python 3.12, 2026-12-15) ran into the following. In the next release (see
+[CHANGELOG](./CHANGELOG.md), Unreleased) `requirements.txt` pins `av<19`, the certificate
+hint and the short-link cache are code fixes, and the model and screenshot items are guidance
+in SKILL.md and `--doctor`:
+
+- **Install into a venv** inside the skill folder:
+  `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`, then run
+  `.venv/bin/python scripts/transcribe.py --doctor`. Read its `warnings`.
+- **Model.** `medium` did not finish a 17-minute video in 22 minutes; `small` took about 20
+  minutes (roughly realtime). Use `--model small` or `AUDIO_TLDR_MODEL=small`, and install
+  `pypinyin` and `jellyfish` so transcript correction can fix the names `small` mishears (on
+  that run it fixed 53 spellings).
+- **Certificates.** A proxy in front of the VM made yt-dlp fail with `CERTIFICATE_VERIFY_FAILED`.
+  The error now says so; on a network you trust, add `--no-check-certificates` to
+  `~/.config/yt-dlp/config`.
+- **Digests with screenshots** open in the Muse app as a single file, so relative image links in
+  `md` break. The skill now delivers those as self-contained `html`.
+- **Short links** (`youtu.be/...?si=...`) and `watch?v=` links of the same video now share one
+  cache entry.
 
 ### Windows notes
 
@@ -585,7 +615,7 @@ Environment variables:
 ```bash
 git clone https://github.com/AugustusW/audio-tldr-skill.git
 cd audio-tldr-skill
-python3 -m pytest tests/   # 706 unit tests, no network or model needed
+python3 -m pytest tests/   # 727 unit tests, no network or model needed
 ```
 
 Transcription quality is measured with `scripts/asr_eval.py` (needs `opencc`, `ffmpeg`, and a
@@ -632,7 +662,7 @@ Not covered: the scripts' command-line flags and output fields, built-in templat
 
 ## Status
 
-v1.0.1 ([CHANGELOG](./CHANGELOG.md)) — core logic is covered by 706 offline unit tests (yt-dlp,
+v1.0.1 ([CHANGELOG](./CHANGELOG.md)) — core logic is covered by 727 offline unit tests (yt-dlp,
 whisper backends, cache, OpenCC, ffmpeg/ffprobe frame extraction, and the Ollama HTTP endpoint
 are mocked; no network or models needed). The full flow has been manually verified (2026-07-19:
 real YouTube download, transcription, cached re-digest, Chinese conversion, `--keep-audio`,

@@ -1683,3 +1683,256 @@ def test_digest_tail_prints_utf8_under_a_legacy_code_page(tmp_path):
                        capture_output=True, env=env)
     assert r.returncode == 0, r.stderr
     assert "記者徐佳仁報導" in json.loads(r.stdout.decode("utf-8"))["tail"]
+
+
+# ── v1.1：YouTube 同一支影片的不同寫法共用一個快取 key ─────────────────
+YT_ID = "ksyQH2yHcwQ"
+YT_FORMS = [
+    f"https://youtu.be/{YT_ID}?si=AbCdEf",
+    f"https://youtu.be/{YT_ID}",
+    f"https://www.youtube.com/watch?v={YT_ID}",
+    f"https://youtube.com/watch?v={YT_ID}&t=42s&list=PL123",
+    f"https://m.youtube.com/watch?feature=share&v={YT_ID}",
+    f"https://www.youtube.com/shorts/{YT_ID}",
+    f"https://www.youtube.com/live/{YT_ID}?si=x",
+    f"https://www.youtube-nocookie.com/embed/{YT_ID}",
+    f"https://music.youtube.com/watch?v={YT_ID}",
+]
+
+
+def test_cache_key_youtube_forms_share_one_key():
+    keys = {transcribe.cache_key(u) for u in YT_FORMS}
+    assert len(keys) == 1
+
+
+def test_cache_key_youtube_canonical_equals_v1_0_watch_key():
+    """1.0 相容：最常見的 watch?v= 寫法，新舊 key 一樣，舊 entry 不必搬。"""
+    plain = f"https://www.youtube.com/watch?v={YT_ID}"
+    legacy = transcribe.hashlib.sha256(transcribe._normalize_url(plain).encode()).hexdigest()
+    assert transcribe.cache_key(plain) == legacy == transcribe.cache_key(YT_FORMS[0])
+
+
+def test_cache_key_youtube_without_video_id_unchanged():
+    for u in ("https://www.youtube.com/@somechannel/videos",
+              "https://www.youtube.com/playlist?list=PL123",
+              "https://youtu.be/short"):                       # 不是 11 碼 id：維持 1.0 行為
+        assert transcribe.cache_key(u) == transcribe.hashlib.sha256(
+            transcribe._normalize_url(u).encode()).hexdigest()
+
+
+def _legacy_entry(tmp_path, monkeypatch, url):
+    """1.0 寫下的 entry：key 是 _normalize_url(url) 的 sha256。"""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    key = transcribe.hashlib.sha256(transcribe._normalize_url(url).encode()).hexdigest()
+    d = tmp_path / "audio-tldr" / key
+    d.mkdir(parents=True)
+    (d / "transcript.txt").write_text("LEGACY")
+    (d / "meta.json").write_text(json.dumps({
+        "title": "t", "source": url, "language": "zh", "backend": "faster-whisper",
+        "transcript_path": str(d / "transcript.txt")}))
+    return key
+
+
+def test_legacy_youtu_be_entry_still_hits_from_any_form(tmp_path, monkeypatch, capsys):
+    """1.0 用 youtu.be 連結轉錄過：升級後換成 watch?v= 或另一個短連結都要命中舊 entry，不重新下載。"""
+    key = _legacy_entry(tmp_path, monkeypatch, f"https://youtu.be/{YT_ID}?si=old")
+    monkeypatch.setattr(transcribe, "download_audio", lambda *a, **k: pytest.fail("不該重新下載"))
+    for u in (f"https://www.youtube.com/watch?v={YT_ID}", f"https://youtu.be/{YT_ID}?si=new"):
+        assert transcribe.main([u]) == 0
+        out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert out["cache_hit"] is True and key in out["transcript_path"]
+
+
+def test_resolve_cache_key_prefers_canonical_entry(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    url = f"https://youtu.be/{YT_ID}"
+    assert transcribe.resolve_cache_key(url) == transcribe.cache_key(url)      # 都沒有：用新 key
+    legacy = _legacy_entry(tmp_path, monkeypatch, url)
+    assert transcribe.resolve_cache_key(url) == legacy                         # 只有舊的：用舊 key
+    (tmp_path / "audio-tldr" / transcribe.cache_key(url)).mkdir()
+    (tmp_path / "audio-tldr" / transcribe.cache_key(url) / "meta.json").write_text("{}")
+    assert transcribe.resolve_cache_key(url) == transcribe.cache_key(url)      # 兩個都有：新的優先
+
+
+# ── v1.1：doctor 的版本、硬體與警告；已知不相容組合的執行期提示 ──────────
+def _info(**over):
+    base = {"backends": {"mlx_whisper": False, "faster_whisper": True, "whisper_cpp": False,
+                         "openai_whisper": False},
+            "selected_backend": "faster-whisper", "pypinyin": True, "jellyfish": True,
+            "versions": {"faster_whisper": "1.2.1", "av": "18.1.1"},
+            "hardware": {"cuda_devices": 0, "apple_silicon": False, "cpu_count": 2}}
+    base.update(over)
+    return base
+
+
+def test_doctor_warns_av_19_with_faster_whisper():
+    w = transcribe._doctor_warnings(_info(versions={"faster_whisper": "1.2.1", "av": "19.1.0"}))
+    assert any('-m pip install "av<19"' in x for x in w)
+    assert any("av<19" in x for x in transcribe._doctor_warnings(
+        _info(versions={"faster_whisper": "1.2.0", "av": "19.0.0rc1"})))
+    # 沒驗過的新版 faster-whisper（可能已修）、版本字串解析不了：不警告
+    for v in ({"faster_whisper": "1.3.0", "av": "19.1.0"}, {"faster_whisper": "1.2.1", "av": "weird"}):
+        assert not any("av<19" in x for x in transcribe._doctor_warnings(_info(versions=v)))
+    assert not any("av<19" in x for x in transcribe._doctor_warnings(_info()))
+    # faster-whisper 沒裝時 av 版本不相干
+    assert not any("av<19" in x for x in transcribe._doctor_warnings(
+        _info(versions={"faster_whisper": None, "av": "19.1.0"})))
+
+
+def test_doctor_warns_cpu_only_for_default_model():
+    assert any("--model small" in x for x in transcribe._doctor_warnings(_info()))
+    for hw in ({"cuda_devices": 1, "apple_silicon": False, "cpu_count": 8},
+               {"cuda_devices": None, "apple_silicon": True, "cpu_count": 8},
+               {"cuda_devices": None, "apple_silicon": False, "cpu_count": 8}):   # 未知（沒有 ctranslate2）不誤報
+        assert not any("--model small" in x for x in transcribe._doctor_warnings(_info(hardware=hw)))
+    # mlx-whisper 是 Apple GPU：不算 CPU only
+    assert not any("--model small" in x for x in transcribe._doctor_warnings(
+        _info(selected_backend="mlx-whisper")))
+
+
+def test_doctor_warns_missing_checker():
+    w = transcribe._doctor_warnings(_info(jellyfish=False))
+    assert any("pip install pypinyin jellyfish" in x for x in w)
+    assert transcribe.CHECKER_FIX not in transcribe._doctor_warnings(_info())
+
+
+def test_doctor_output_has_versions_hardware_warnings(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    monkeypatch.setattr(transcribe, "_candidate_interpreters", lambda: [])
+    assert transcribe.main(["--doctor"]) == 0
+    info = json.loads(capsys.readouterr().out)
+    assert set(info["versions"]) >= {"faster_whisper", "av", "huggingface_hub", "ctranslate2", "yt_dlp"}
+    assert set(info["hardware"]) == {"cuda_devices", "apple_silicon", "cpu_count"}
+    assert isinstance(info["warnings"], list)
+
+
+def test_av_metadata_errors_failure_prints_fix(monkeypatch, tmp_path, capsys):
+    """faster-whisper 1.2.x 配 av 19：TypeError metadata_errors → 結束碼 3、印出修法，不是含糊的 backend failed。"""
+    _fake_transcription(monkeypatch, tmp_path)
+    def boom(*a, **k):
+        raise TypeError("open() got an unexpected keyword argument 'metadata_errors'")
+    monkeypatch.setattr(transcribe, "_run_backend", boom)
+    monkeypatch.setattr(transcribe, "detect_backend", lambda: "faster-whisper")
+    assert transcribe.main(["https://youtu.be/avbreak00001"]) == 3
+    assert '-m pip install "av<19"' in capsys.readouterr().err
+
+
+def test_other_type_error_is_still_a_backend_failure(monkeypatch, tmp_path, capsys):
+    _fake_transcription(monkeypatch, tmp_path)
+    def boom(*a, **k):
+        raise TypeError("unsupported transcription options: ['x']")
+    monkeypatch.setattr(transcribe, "_run_backend", boom)
+    assert transcribe.main(["https://youtu.be/othertype01"]) == 2
+    assert "av<19" not in capsys.readouterr().err
+
+
+def test_cpu_only_default_model_note(monkeypatch, tmp_path, capsys):
+    _fake_transcription(monkeypatch, tmp_path)
+    monkeypatch.setattr(transcribe, "detect_backend", lambda: "faster-whisper")
+    monkeypatch.setattr(transcribe, "_hardware", lambda: {"cuda_devices": 0, "apple_silicon": False, "cpu_count": 2})
+    monkeypatch.delenv("AUDIO_TLDR_MODEL", raising=False)
+    assert transcribe.main(["https://youtu.be/cpuonly0001"]) == 0
+    assert "--model small" in capsys.readouterr().err
+    assert transcribe.main(["https://youtu.be/cpuonly0002", "--model", "small"]) == 0
+    assert "--model small" not in capsys.readouterr().err          # 有指定模型就不提示
+
+
+def test_download_certificate_error_hint(monkeypatch):
+    class R:
+        returncode = 1
+        stdout = ""
+        stderr = "ERROR: [youtube] x: Unable to download: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] ...>"
+    monkeypatch.setattr(transcribe, "ytdlp_command", lambda: ["yt-dlp"])
+    monkeypatch.setattr(transcribe.subprocess, "run", lambda *a, **k: R())
+    with pytest.raises(transcribe.DownloadError) as e:
+        transcribe.download_audio("https://youtu.be/x", Path("/tmp"))
+    assert "--no-check-certificates" in str(e.value)
+
+
+def test_frames_stub_under_new_key_does_not_hide_legacy_transcript(tmp_path, monkeypatch, capsys):
+    """1.0：watch?v= 跑過 frames（新 key 只有 frames-only stub），youtu.be 轉錄過（舊 key 有 transcript）。
+    1.1 用 youtu.be 讀：要命中舊 transcript，不能因為新 key 的資料夾存在就重新轉錄。"""
+    legacy = _legacy_entry(tmp_path, monkeypatch, f"https://youtu.be/{YT_ID}")
+    stub = tmp_path / "audio-tldr" / transcribe.cache_key(f"https://www.youtube.com/watch?v={YT_ID}")
+    stub.mkdir(parents=True)
+    (stub / "meta.json").write_text(json.dumps({"frames_only": True, "source": "x"}))
+    monkeypatch.setattr(transcribe, "download_audio", lambda *a, **k: pytest.fail("不該重新下載"))
+    assert transcribe.main([f"https://youtu.be/{YT_ID}"]) == 0
+    out = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert out["cache_hit"] is True and legacy in out["transcript_path"]
+    assert transcribe.resolve_cache_key(f"https://youtu.be/{YT_ID}") == stub.name   # frames 看任何 entry
+
+
+def test_clear_removes_every_spelling_of_the_video(tmp_path, monkeypatch, capsys):
+    legacy = _legacy_entry(tmp_path, monkeypatch, f"https://youtu.be/{YT_ID}?si=a")
+    new = tmp_path / "audio-tldr" / transcribe.cache_key(f"https://www.youtube.com/watch?v={YT_ID}")
+    new.mkdir(parents=True)
+    (new / "meta.json").write_text("{}")
+    transcribe.cmd_clear(f"https://www.youtube.com/watch?v={YT_ID}&t=10")
+    assert not new.exists() and not (tmp_path / "audio-tldr" / legacy).exists()
+
+
+def _entry(tmp_path, key, meta):
+    d = tmp_path / "audio-tldr" / key
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "meta.json").write_text(meta if isinstance(meta, str) else json.dumps(meta))
+    return d
+
+
+def test_clear_leaves_every_other_entry(tmp_path, monkeypatch):
+    """--clear 是刪資料的指令：只刪同一支影片，其他影片、非 YouTube、壞掉的 meta 都要留著。"""
+    _legacy_entry(tmp_path, monkeypatch, f"https://youtu.be/{YT_ID}")
+    other_vid = "AAAAAAAAAAA"
+    keep = [
+        _entry(tmp_path, "k-other", {"source": f"https://youtu.be/{other_vid}"}),
+        _entry(tmp_path, "k-other2", {"source": f"https://www.youtube.com/watch?v={other_vid}&t=3"}),
+        _entry(tmp_path, "k-apple", {"source": "https://podcasts.apple.com/us/podcast/x/id1?i=2"}),
+        _entry(tmp_path, "k-vimeo", {"source": "https://vimeo.com/123"}),
+        _entry(tmp_path, "k-local", {"source": "/tmp/a.mp3"}),
+        _entry(tmp_path, "k-nosrc", {"title": "no source"}),
+        _entry(tmp_path, "k-broken", "{not json"),
+        _entry(tmp_path, "k-playlist", {"source": "https://www.youtube.com/playlist?list=PL1"}),
+    ]
+    transcribe.cmd_clear(f"https://www.youtube.com/watch?v={YT_ID}")
+    assert all(d.exists() for d in keep)
+    assert sorted(p.name for p in (tmp_path / "audio-tldr").iterdir()) == sorted(d.name for d in keep)
+
+
+def test_clear_non_youtube_url_deletes_one_entry(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    url = "https://vimeo.com/123"
+    target = _entry(tmp_path, transcribe.cache_key(url), {"source": url})
+    keep = _entry(tmp_path, "k-yt", {"source": f"https://youtu.be/{YT_ID}"})
+    transcribe.cmd_clear(url)
+    assert not target.exists() and keep.exists()
+
+
+def test_canonical_youtube_edge_forms():
+    assert transcribe._canonical_youtube("https://www.youtube.com/embed/videoseries?list=PLabc") is None
+    assert transcribe.cache_key("https://www.youtube.com/embed/videoseries?list=PLabc") != \
+        transcribe.cache_key("https://www.youtube.com/embed/videoseries?list=PLxyz")
+    a, b = "AAAAAAAAAAA", "BBBBBBBBBBB"
+    assert transcribe._canonical_youtube(f"https://www.youtube.com/watch?v={a}&v={b}").endswith(a)
+
+
+def test_non_youtube_keys_unchanged_from_v1_0():
+    for u in ("https://vimeo.com/123?utm_source=x",
+              "https://podcasts.apple.com/us/podcast/some-show/id123456789?i=1000600000000",
+              "https://example.com/talk.mp3"):
+        assert transcribe.cache_key(u) == transcribe._legacy_url_key(u)
+
+
+def test_scan_skips_frames_only_stub_when_transcript_wanted(tmp_path, monkeypatch):
+    """掃描分支也要跳過 frames-only stub：stub 先掃到時不能拿它當逐字稿。"""
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path))
+    _entry(tmp_path, "0-stub", {"frames_only": True, "source": f"https://youtu.be/{YT_ID}?t=1"})
+    real = _legacy_entry(tmp_path, monkeypatch, f"https://youtu.be/{YT_ID}?t=9")
+    url = f"https://m.youtube.com/watch?v={YT_ID}&t=5"
+    assert transcribe.resolve_cache_key(url, transcript=True) == real
+    assert transcribe.resolve_cache_key(url) == "0-stub"          # frames：任何 entry 都算
+
+
+def test_doctor_checker_warning_considers_other_interpreters():
+    others = [{"path": "/v/py", "module_backend": True, "pypinyin": True, "jellyfish": True}]
+    assert transcribe.CHECKER_FIX not in transcribe._doctor_warnings(
+        _info(pypinyin=False, jellyfish=False, other_interpreters=others))

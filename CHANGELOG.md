@@ -4,6 +4,44 @@ All notable changes to this project are documented here. **Every release bumps `
 `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` (kept identical) and adds an
 entry below.**
 
+## [Unreleased]
+
+First-run fixes from an install on a CPU-only Linux VM (Muse).
+
+### Fixed
+
+- **YouTube links share one cache entry.** `youtu.be/<id>`, `watch?v=<id>` (with or without
+  `si`, `t`, `list`), `m.`/`music.` hosts, `/shorts/`, `/live/` and `youtube-nocookie.com/embed/`
+  of the same video now resolve to one key (`/embed/` on either host; `/embed/videoseries` is a
+  playlist and is left alone). `https://www.youtube.com/watch?v=<id>` keeps the key 1.0 gave it.
+  Entries 1.0 wrote under another spelling are found where they are and never moved: by their
+  1.0 key, then by the link recorded in their `meta.json` (that scan runs only on a miss). A
+  frames-only entry under the new key does not hide an older transcript. `--clear` removes every
+  entry of the video. After going back to 1.0.x, an entry 1.1 created is found through the
+  `https://www.youtube.com/watch?v=<id>` link of the video, not through a short link.
+- **faster-whisper with av 19.** faster-whisper 1.2.1 and earlier fail on every file with av 19
+  (`TypeError ... 'metadata_errors'`). The README install line pins `av<19`, a new
+  `skills/audio-tldr/requirements.txt` lists a working set, and a transcription that hits the
+  error exits `3` with the fix instead of `2`.
+- **Certificate errors from yt-dlp** (`CERTIFICATE_VERIFY_FAILED`, common behind a proxy) now
+  add a hint naming the cause and the yt-dlp config option.
+
+### Added
+
+- **`--doctor` reports `versions`** (faster-whisper, av, huggingface_hub, ctranslate2, yt-dlp),
+  **`hardware`** (CUDA devices via ctranslate2, Apple Silicon, CPU count) and **`warnings`**, each
+  with its fix: the av 19 pair, a CPU-only machine on the default model (suggests `small`), and a
+  `pypinyin`/`jellyfish` missing from every probed interpreter. A CUDA count that cannot be read is treated as unknown, not as
+  CPU-only.
+- **CPU-only note at transcription.** Without `--model` or `AUDIO_TLDR_MODEL` on a CPU-only
+  machine, stderr suggests `--model small`. The model is never switched automatically.
+- **SKILL.md:** run `--doctor` once on a new machine and offer `small` when it is CPU-only (the
+  old 0.1–0.5× realtime figure is gone: a small VM can be slower than realtime); exit `3` also
+  covers a broken dependency version; digests with frames go out as `html` when the viewer opens
+  a single file (chat apps, phones), since relative images in `md` break there.
+- **README:** a "CPU-only Linux VMs (e.g. Muse)" section; `pypinyin` and `jellyfish` are listed
+  as recommended for Chinese.
+
 ## [1.0.1] - 2026-12-04
 
 ### Fixed

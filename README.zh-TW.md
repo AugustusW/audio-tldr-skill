@@ -112,25 +112,27 @@ cp -r audio-tldr-skill/skills/audio-tldr ~/.codex/skills/audio-tldr        # 個
 | `yt-dlp` | 從網址下載音訊 | `pip install yt-dlp` 或 `brew install yt-dlp` |
 | `ffmpeg` | 音訊抽取/轉檔 | `brew install ffmpeg` / `apt install ffmpeg` |
 | **任選一個** whisper 後端 | 語音轉文字 | 見下表 |
-| `pypinyin`、`jellyfish`（選配） | 逐字稿校正的讀音檢查 | `pip install pypinyin jellyfish`，裝進有 whisper backend 的那個 Python |
+| `pypinyin`、`jellyfish`（中文使用者建議安裝） | 逐字稿校正的讀音檢查；沒裝就跳過校正 | `pip install pypinyin jellyfish`，裝進有 whisper backend 的那個 Python |
 
 whisper 後端（依自動偵測順序）：
 
 | 後端 | 適合 | 安裝 | 預設模型 |
 |---|---|---|---|
 | [mlx-whisper](https://pypi.org/project/mlx-whisper/) | Apple Silicon（最快） | `pip install mlx-whisper` | `large-v3-turbo` |
-| [faster-whisper](https://pypi.org/project/faster-whisper/) | 跨平台 GPU/CPU | `pip install faster-whisper` | `large-v3-turbo` |
+| [faster-whisper](https://pypi.org/project/faster-whisper/) | 跨平台 GPU/CPU | `pip install faster-whisper "av<19"` | `large-v3-turbo` |
 | [whisper.cpp](https://github.com/ggerganov/whisper.cpp) | CPU、零 Python 依賴 | `brew install whisper-cpp` + 設 `AUDIO_TLDR_WHISPER_CPP_MODEL` | （你指定的模型檔） |
 | [openai-whisper](https://pypi.org/project/openai-whisper/) | 原版 CLI | `pip install openai-whisper` | `large-v3-turbo` |
 
 本機檔案不需要 `yt-dlp`，只要有 whisper 後端。
+
+`av<19`：faster-whisper 1.2.1 以前的版本配 av 19 會讓每個檔案都失敗（`TypeError ... 'metadata_errors'`）。`--doctor` 會列出已安裝的版本並對這個組合發出警告，轉錄碰到時以結束碼 `3` 結束並印出修法。[`skills/audio-tldr/requirements.txt`](./skills/audio-tldr/requirements.txt) 列出一組 faster-whisper 可用的版本（Apple Silicon 改裝 `mlx-whisper`）。
 
 URL 來源請確認你有權下載與處理該內容，並遵守來源網站條款與當地著作權規範。
 
 ### 模型選擇
 
 各後端預設一律 `large-v3-turbo`（whisper.cpp 除外——模型由 `AUDIO_TLDR_WHISPER_CPP_MODEL` 檔案決定）。
-純 CPU 環境偏慢時可降到 `small`。單次覆蓋用 `--model`，長期覆蓋用 `AUDIO_TLDR_MODEL`（flag 優先）。
+純 CPU 環境偏慢時可降到 `small`。`--doctor` 會列出 `hardware`，在純 CPU 環境（沒有 CUDA 裝置、不是 Apple Silicon）會附一條建議改用 `small` 的警告；在這種環境沒指定 `--model` 就轉錄，也會印出同一句提示。單次覆蓋用 `--model`，長期覆蓋用 `AUDIO_TLDR_MODEL`（flag 優先）。
 短名會依後端自動映射（mlx 上的標準名稱對應到 `mlx-community` 上實際存在的轉換版，其中 `medium`
 是 4-bit 版；其他名稱補 `mlx-community/whisper-` 前綴；完整 HF repo 路徑原樣使用；具名別名對應到
 該後端的社群轉換版——見下方說明）：
@@ -174,6 +176,16 @@ whisper.cpp 使用者可將 `AUDIO_TLDR_WHISPER_CPP_MODEL` 指向 Hugging Face �
 轉換是逐段進行，而且只套用在真的含有簡體字的段落。本來就是繁體的段落原樣通過，
 所以兩邊都合法的字（干、里、吃）與慣用語表會改寫的詞（「文件」作 document 解）
 都會保留講者原本的用字。
+
+### 純 CPU 的 Linux VM（例如 Muse）
+
+在小型雲端 VM 裡跑的 agent（例如 Muse）沒有 GPU。在 Muse 上第一次安裝（1.5 vCPU、6 GB RAM、Python 3.12，2026-12-15）碰到下面幾件事。下一版（見 [CHANGELOG](./CHANGELOG.md) 的 Unreleased）中，`requirements.txt` 固定 `av<19`，憑證提示與短連結快取是程式修正，模型與截圖兩項是 SKILL.md 與 `--doctor` 的指引：
+
+- **裝進 skill 資料夾裡的 venv**：`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`，再跑 `.venv/bin/python scripts/transcribe.py --doctor`，看 `warnings`。
+- **模型**：`medium` 跑一支 17 分鐘的影片 22 分鐘還沒跑完；`small` 約 20 分鐘（大約等於影片長度）。用 `--model small` 或 `AUDIO_TLDR_MODEL=small`，並裝 `pypinyin`、`jellyfish`，讓逐字稿校正修掉 `small` 聽錯的名字（那次修了 53 處）。
+- **憑證**：VM 前面的代理讓 yt-dlp 出現 `CERTIFICATE_VERIFY_FAILED`。錯誤訊息現在會直接說明；在信任的網路上，可以把 `--no-check-certificates` 加進 `~/.config/yt-dlp/config`。
+- **有截圖的摘要**：Muse App 只開單一檔案，`md` 的相對路徑圖片會破圖。現在這種情況會交付自包含的 `html`。
+- **短連結**：同一支影片的 `youtu.be/...?si=...` 與 `watch?v=` 連結現在共用同一筆快取。
 
 ### Windows 注意事項
 
@@ -455,7 +467,7 @@ Codex：`GPT-5.6 Terra`）——用 `digest_model` 偏好指定模型或關閉�
 ```bash
 git clone https://github.com/AugustusW/audio-tldr-skill.git
 cd audio-tldr-skill
-python3 -m pytest tests/   # 706 個單元測試，不需網路或模型
+python3 -m pytest tests/   # 727 個單元測試，不需網路或模型
 ```
 
 轉錄品質用 `scripts/asr_eval.py` 量測（需要 `opencc`、`ffmpeg` 與一個 whisper backend；不屬於 skill 本身）：
@@ -496,7 +508,7 @@ marketplace 版號、CHANGELOG 最新一筆，只要有一項跟 `plugin.json` �
 
 ## 狀態
 
-v1.0.1（[CHANGELOG](./CHANGELOG.md)）——核心邏輯有 706 個離線單元測試（yt-dlp、whisper 後端、
+v1.0.1（[CHANGELOG](./CHANGELOG.md)）——核心邏輯有 727 個離線單元測試（yt-dlp、whisper 後端、
 快取、OpenCC、ffmpeg/ffprobe 影格擷取、Ollama HTTP 端點皆以 mock 模擬，不需網路或模型）。
 完整流程於 2026-07-19 人工驗證
 （真實 YouTube 下載、轉錄、快取重摘要、中文轉換、`--keep-audio`、output 資料夾 md/html 摘要、

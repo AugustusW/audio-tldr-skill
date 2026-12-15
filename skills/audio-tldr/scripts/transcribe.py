@@ -51,15 +51,92 @@ def _canonical_apple(url: str):
     return None
 
 
+_YT_HOSTS = frozenset({"youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com",
+                       "music.youtube.com", "youtube-nocookie.com", "www.youtube-nocookie.com"})
+_YT_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+
+
+def _canonical_youtube(url: str):
+    """Any form of one YouTube video -> https://www.youtube.com/watch?v=<id>.
+    youtu.be/<id>, /watch?v=<id> (any host variant, any extra params), /shorts/,
+    /live/ and /embed/ all name the same video. The canonical string is exactly
+    what 1.0 computed for a bare watch?v= link, so those entries keep their key.
+    Returns None when there is no 11-character video id (channel, playlist)."""
+    p = urlparse(url)
+    host = p.netloc.lower()
+    if host not in _YT_HOSTS:
+        return None
+    parts = [x for x in p.path.split("/") if x]
+    if host == "youtu.be":
+        vid = parts[0] if parts else None
+    elif parts[:1] == ["watch"]:
+        vid = next((v for k, v in parse_qsl(p.query) if k == "v"), None)  # first v, as YouTube does
+    elif len(parts) >= 2 and parts[0] in ("shorts", "live", "embed"):
+        vid = parts[1]
+    else:
+        vid = None
+    if not vid or vid == "videoseries" or not _YT_ID.fullmatch(vid):  # /embed/videoseries = a playlist
+        return None
+    return f"https://www.youtube.com/watch?v={vid}"
+
+
+def _legacy_url_key(source: str) -> str:
+    """The key 1.0.x computed for a URL (before YouTube canonicalization)."""
+    canon = _canonical_apple(source) or _normalize_url(source)
+    return hashlib.sha256(canon.encode()).hexdigest()
+
+
 def cache_key(source: str) -> str:
     if is_url(source):
-        canon = _canonical_apple(source) or _normalize_url(source)
+        canon = _canonical_apple(source) or _canonical_youtube(source) or _normalize_url(source)
         return hashlib.sha256(canon.encode()).hexdigest()
     h = hashlib.sha256()
     with open(source, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def _has_transcript(d: Path) -> bool:
+    """An entry load_cached() would accept (not a frames-only stub). Read-only."""
+    meta = _read_json(d / "meta.json")
+    return (isinstance(meta, dict) and "transcript_path" in meta and not meta.get("frames_only")
+            and resolve_entry_file(d, "transcript") is not None)
+
+
+def _same_video_entries(source: str):
+    """Entries recorded under another spelling of the same YouTube video. 1.0 keyed
+    youtu.be/<id>, watch?v=<id>&t=.., ...&list=.. separately; their meta.json keeps
+    the original link. Reads every entry's meta.json, so callers only use it on a miss."""
+    canon = _canonical_youtube(source)
+    if not canon:
+        return
+    for sub in _iter_entries():
+        src = (_read_json(sub / "meta.json") or {}).get("source")
+        if isinstance(src, str) and _canonical_youtube(src) == canon:
+            yield sub
+
+
+def resolve_cache_key(source: str, *, transcript: bool = False) -> str:
+    """The key to read with (1.x compatibility: an entry written by 1.0.x under
+    another spelling of the same link keeps hitting; old entries are never moved).
+    Order: the current key, the 1.0.x key, then any entry whose recorded source is
+    the same YouTube video. With transcript=True only an entry that holds a
+    transcript counts (a frames-only stub under the current key must not hide an
+    old transcript); otherwise any existing entry does. Nothing found -> the
+    current key, which is where new entries are written."""
+    key = cache_key(source)
+    if not is_url(source):
+        return key
+    ok = _has_transcript if transcript else Path.exists
+    keys = [key] + [k for k in (_legacy_url_key(source),) if k != key]
+    for k in keys:
+        if ok(cache_dir() / k):
+            return k
+    for sub in _same_video_entries(source):
+        if ok(sub):
+            return sub.name
+    return key
 
 
 def cache_dir() -> Path:
@@ -404,6 +481,18 @@ def ytdlp_command(windows=None):
     return next((c for c in order if c), None)
 
 
+CERT_HINT = ("hint: certificate verification failed — usually a proxy or a missing CA bundle on "
+             "this machine, not the link. On a network you trust you can add --no-check-certificates "
+             "to ~/.config/yt-dlp/config (this turns off TLS verification for yt-dlp)")
+
+
+def _ytdlp_error(stage: str, stderr: str) -> str:
+    msg = f"yt-dlp {stage} failed: {stderr.strip()[:300]}"
+    if "certificate verify failed" in stderr.lower().replace("_", " "):
+        msg += "\n" + CERT_HINT
+    return msg
+
+
 def download_audio(url: str, workdir: Path):
     ytdlp = ytdlp_command()
     if not ytdlp:
@@ -413,7 +502,7 @@ def download_audio(url: str, workdir: Path):
         capture_output=True, text=True, timeout=120,
     )
     if probe.returncode != 0:
-        raise DownloadError(f"yt-dlp probe failed: {probe.stderr.strip()[:300]}")
+        raise DownloadError(_ytdlp_error("probe", probe.stderr))
     info = json.loads(probe.stdout)
     title = info.get("title", "untitled")
     safe = "".join(c for c in title if c.isalnum() or c in " -_")[:80] or "audio"
@@ -424,7 +513,7 @@ def download_audio(url: str, workdir: Path):
         capture_output=True, text=True, timeout=1800,
     )
     if dl.returncode != 0:
-        raise DownloadError(f"yt-dlp download failed: {dl.stderr.strip()[:300]}")
+        raise DownloadError(_ytdlp_error("download", dl.stderr))
     if not out.exists():
         found = sorted(workdir.glob("*.mp3"))
         if not found:
@@ -564,6 +653,72 @@ def _maybe_reexec(raw_argv):
             _reexec_into(cand, os.path.abspath(__file__), raw_argv)
 
 
+AV_FIX = ('faster-whisper 1.2.1 and earlier cannot open audio with av 19 or later (av.open() '
+          'lost its "metadata_errors" argument). Fix: "{python}" -m pip install "av<19"')
+AV_BROKEN_THROUGH = (1, 2, 1)   # last faster-whisper release checked against av 19 (2026-12-15)
+CPU_ONLY_NOTE = ("CPU only (no CUDA GPU, not Apple Silicon): the default model large-v3-turbo is "
+                 "slow here. Try --model small (or set AUDIO_TLDR_MODEL=small); small mishears "
+                 "more names, so keep transcript correction on (pip install pypinyin jellyfish)")
+CHECKER_FIX = ("transcript correction is skipped without its sound checker: pip install pypinyin "
+               "jellyfish (into the Python that has your whisper backend; recommended for Chinese)")
+_VERSIONED = {"faster_whisper": "faster-whisper", "av": "av", "huggingface_hub": "huggingface_hub",
+              "ctranslate2": "ctranslate2", "yt_dlp": "yt-dlp"}
+
+
+def _pkg_version(dist: str):
+    try:
+        from importlib import metadata
+        return metadata.version(dist)
+    except Exception:  # noqa: BLE001 — not installed, or broken metadata
+        return None
+
+
+def _version_tuple(version):
+    """Leading numeric parts of a version string ("19.0.0rc1" -> (19, 0, 0)); None if unparsable."""
+    m = re.match(r"\d+(\.\d+)*", version or "")
+    return tuple(int(x) for x in m.group(0).split(".")) if m else None
+
+
+def _hardware() -> dict:
+    import platform
+    cuda = None
+    if _module_available("ctranslate2"):
+        try:
+            import ctranslate2
+            cuda = ctranslate2.get_cuda_device_count()
+        except Exception:  # noqa: BLE001
+            cuda = None
+    return {"cuda_devices": cuda,
+            "apple_silicon": platform.system() == "Darwin" and platform.machine() == "arm64",
+            "cpu_count": os.cpu_count()}
+
+
+def _cpu_only(backend, hw: dict) -> bool:
+    """A whisper backend that will run on the CPU: faster-whisper / openai-whisper,
+    ctranslate2 reports zero CUDA devices, off Apple Silicon. Unknown (None: no
+    ctranslate2, e.g. openai-whisper on torch) is not CPU-only — no false alarm.
+    openai-whisper on a torch GPU beside a CPU-only ctranslate2 still gets the note;
+    it is only a hint, never an action."""
+    return (backend in ("faster-whisper", "openai-whisper")
+            and hw.get("cuda_devices") == 0 and not hw.get("apple_silicon"))
+
+
+def _doctor_warnings(info: dict) -> list:
+    """Known first-run problems, each with the command that fixes it."""
+    out = []
+    v = info.get("versions") or {}
+    fw, av = _version_tuple(v.get("faster_whisper")), _version_tuple(v.get("av"))
+    if fw and av and fw <= AV_BROKEN_THROUGH and av[0] >= 19:
+        out.append(AV_FIX.format(python=info.get("python", {}).get("path") or sys.executable))
+    if _cpu_only(info.get("selected_backend"), info.get("hardware") or {}):
+        out.append(CPU_ONLY_NOTE)
+    both = lambda d: bool(d.get("pypinyin") and d.get("jellyfish"))
+    # correct.py re-execs into whichever interpreter has both, so only warn when none does
+    if not both(info) and not any(both(o) for o in info.get("other_interpreters") or []):
+        out.append(CHECKER_FIX)
+    return out
+
+
 def cmd_doctor() -> int:
     """Environment diagnosis: distinguish 'not installed' from 'installed in
     another Python' from 'importable but Metal blocked (sandbox)'."""
@@ -584,6 +739,8 @@ def cmd_doctor() -> int:
         "pypinyin": _module_available("pypinyin"),
         "jellyfish": _module_available("jellyfish"),
         "selected_backend": detect_backend(),
+        "versions": {k: _pkg_version(d) for k, d in _VERSIONED.items()},
+        "hardware": _hardware(),
         "other_interpreters": [],
         "metal": None,
     }
@@ -604,6 +761,7 @@ def cmd_doctor() -> int:
                              else (r.stderr.strip()[-300:] or "Metal init failed")}
         except (OSError, subprocess.TimeoutExpired) as e:
             info["metal"] = {"available": False, "error": str(e)}
+    info["warnings"] = _doctor_warnings(info)
     print(json.dumps(info, ensure_ascii=False, indent=2))
     return 0
 
@@ -1038,18 +1196,25 @@ def cmd_cache_info() -> int:
 
 
 def cmd_clear(source: str) -> int:
-    target = None
+    targets = []
     try:
-        target = cache_dir() / cache_key(source)
+        key = cache_key(source)
+        targets.append(cache_dir() / key)
+        if is_url(source):
+            # Every entry of this link: 1.0.x keyed other spellings separately.
+            targets.append(cache_dir() / _legacy_url_key(source))
+            targets.extend(_same_video_entries(source))
     except OSError:
         pass  # local file no longer exists -> fall back to meta.source match
-    if target is None or not target.exists():
+    targets = [t for i, t in enumerate(targets) if t.exists() and t not in targets[:i]]
+    if not targets:
         for sub in _iter_entries():
             if (_read_json(sub / "meta.json") or {}).get("source") == source:
-                target = sub
+                targets = [sub]
                 break
-    if target is not None and target.exists():
-        shutil.rmtree(target, ignore_errors=True)
+    if targets:
+        for t in targets:
+            shutil.rmtree(t, ignore_errors=True)
         print(f"cleared: {source}")
     else:
         print(f"no cache entry for: {source}")
@@ -1601,7 +1766,7 @@ def main(argv=None):
             args.source = new_src
 
     prune_expired()  # no-op unless the user configured a retention
-    key = cache_key(args.source)
+    key = resolve_cache_key(args.source, transcript=True)
     d = cache_dir() / key
     if not args.force:
         meta = load_cached(key)
@@ -1642,6 +1807,9 @@ def main(argv=None):
         except ModelAliasError as e:
             print(str(e), file=sys.stderr)
             return 2
+
+    if not args.model and not os.environ.get("AUDIO_TLDR_MODEL") and _cpu_only(backend, _hardware()):
+        print(f"note: {CPU_ONLY_NOTE}", file=sys.stderr)
 
     title = Path(args.source).stem
     audio_path = args.source
@@ -1698,6 +1866,10 @@ def main(argv=None):
         print(f"backend {backend} failed: {err[:300]}", file=sys.stderr)
         return 2
     except Exception as e:  # backend python API failures (model load, OOM, ...)
+        if isinstance(e, TypeError) and "metadata_errors" in str(e):
+            print(f"backend {backend} failed: {e}\n{AV_FIX.format(python=sys.executable)}",
+                  file=sys.stderr)
+            return 3
         print(f"backend {backend} failed: {e}", file=sys.stderr)
         return 2
     finally:

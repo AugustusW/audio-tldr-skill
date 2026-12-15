@@ -14,6 +14,7 @@ _t_spec = importlib.util.spec_from_file_location("_transcribe", _HERE / "transcr
 _transcribe = importlib.util.module_from_spec(_t_spec)
 _t_spec.loader.exec_module(_transcribe)
 cache_key = _transcribe.cache_key
+resolve_cache_key = _transcribe.resolve_cache_key
 cache_dir = _transcribe.cache_dir
 is_url = _transcribe.is_url
 
@@ -194,7 +195,7 @@ def main(argv=None, run=subprocess.run) -> int:
         return 2
 
     source = a.source
-    key = cache_key(source)
+    key = resolve_cache_key(source)
     entry = cache_dir() / key
     fdir = entry / "frames"
     mani_path = fdir / "manifest.json"
