@@ -179,7 +179,7 @@ whisper.cpp 使用者可將 `AUDIO_TLDR_WHISPER_CPP_MODEL` 指向 Hugging Face �
 
 ### 純 CPU 的 Linux VM（例如 Muse）
 
-在小型雲端 VM 裡跑的 agent（例如 Muse）沒有 GPU。在 Muse 上第一次安裝（1.5 vCPU、6 GB RAM、Python 3.12，2026-12-15）碰到下面幾件事。下一版（見 [CHANGELOG](./CHANGELOG.md) 的 Unreleased）中，`requirements.txt` 固定 `av<19`，憑證提示與短連結快取是程式修正，模型與截圖兩項是 SKILL.md 與 `--doctor` 的指引：
+在小型雲端 VM 裡跑的 agent（例如 Muse）沒有 GPU。在 Muse 上第一次安裝（1.5 vCPU、6 GB RAM、Python 3.12，2026-12-15）碰到下面幾件事。1.1.0 起（見 [CHANGELOG](./CHANGELOG.md)），`requirements.txt` 固定 `av<19`，憑證提示與短連結快取是程式修正，模型與截圖兩項是 skill 說明（SKILL.md、`references/frames.md`）與 `--doctor` 的指引：
 
 - **裝進 skill 資料夾裡的 venv**：`python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`，再跑 `.venv/bin/python scripts/transcribe.py --doctor`，看 `warnings`。
 - **模型**：`medium` 跑一支 17 分鐘的影片 22 分鐘還沒跑完；`small` 約 20 分鐘（大約等於影片長度）。用 `--model small` 或 `AUDIO_TLDR_MODEL=small`，並裝 `pypinyin`、`jellyfish`，讓逐字稿校正修掉 `small` 聽錯的名字（那次修了 53 處）。
@@ -291,11 +291,19 @@ python3 scripts/transcribe.py --format vtt "<來源>"   # transcript.vtt，標�
 1. **轉錄**（`scripts/transcribe.py`）——算快取鍵（網址正規化或檔案內容 hash），命中直接秒回；
    未命中才 yt-dlp 下載 → 用最佳可用 whisper 後端轉錄 → 把 `transcript.txt` + `meta.json`
    存進 `~/.cache/audio-tldr/<sha256>/`。網址來源另外把來源自己的資訊（標題、頻道、說明欄、
-   章節、tags）存成 `context.json`，用的是本來就抓到的 metadata。
+   章節、tags）存成 `context.json`，用的是本來就抓到的 metadata。整段跑完才寫入快取，中途被中斷就要
+   重來。下載或轉錄超過 30 秒時，每 30 秒在 stderr 印一行（先是 `downloading: 1m00s elapsed`，
+   接著 `transcribing: 2m30s elapsed, audio 96 min, 41% done`，百分比只有 faster-whisper 有）。
+   這些行只代表行程還在跑；SKILL.md 也要求 agent 放到背景執行。
 2. **Digest**——agent 讀快取逐字稿，產出重點、摘要、（長內容）大致時間軸。你的請求沒說要怎麼整理時，
    會先用**純對話文字**詢問（不出選單元件，透過通訊軟體純文字溝通也能用）。每份摘要同時存入
    output 資料夾（預設 `./audio-tldr-output/`），檔名 `<標題>-<日期>-<方式>.md`（或 `.html`）。
    換角度重摘要完全跳過第一段。
+
+兩段前後的動作合併成三個指令：`correct.py prepare` 轉錄（或讀快取）並一次備齊摘要需要的東西，
+`correct.py apply` 檢查並套用校正，`correct.py finish` 記錄用量。SKILL.md 只放每次都要遵守的內容；
+特定請求才用到的（截圖、字幕、本機 Ollama、快取管理、自訂樣板、疑難排解）在 `references/`，
+需要時才讀。**手動安裝時請複製整個 `audio-tldr` 資料夾，不要只複製 SKILL.md。**
 
 ## 隱私
 
@@ -467,7 +475,7 @@ Codex：`GPT-5.6 Terra`）——用 `digest_model` 偏好指定模型或關閉�
 ```bash
 git clone https://github.com/AugustusW/audio-tldr-skill.git
 cd audio-tldr-skill
-python3 -m pytest tests/   # 727 個單元測試，不需網路或模型
+python3 -m pytest tests/   # 807 個單元測試，不需網路或模型
 ```
 
 轉錄品質用 `scripts/asr_eval.py` 量測（需要 `opencc`、`ffmpeg` 與一個 whisper backend；不屬於 skill 本身）：
@@ -508,7 +516,7 @@ marketplace 版號、CHANGELOG 最新一筆，只要有一項跟 `plugin.json` �
 
 ## 狀態
 
-v1.1.0（[CHANGELOG](./CHANGELOG.md)）——核心邏輯有 727 個離線單元測試（yt-dlp、whisper 後端、
+v1.1.0（[CHANGELOG](./CHANGELOG.md)）——核心邏輯有 807 個離線單元測試（yt-dlp、whisper 後端、
 快取、OpenCC、ffmpeg/ffprobe 影格擷取、Ollama HTTP 端點皆以 mock 模擬，不需網路或模型）。
 完整流程於 2026-07-19 人工驗證
 （真實 YouTube 下載、轉錄、快取重摘要、中文轉換、`--keep-audio`、output 資料夾 md/html 摘要、

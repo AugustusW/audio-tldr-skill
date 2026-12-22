@@ -4,6 +4,40 @@ All notable changes to this project are documented here. **Every release bumps `
 `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` (kept identical) and adds an
 entry below.**
 
+## [Unreleased]
+
+### Added
+
+- **Progress lines during a long run.** A download or a transcription that takes longer than
+  30 seconds prints one line on stderr every 30 seconds: `downloading: 1m00s elapsed`, then
+  `transcribing: 2m30s elapsed, audio 96 min, 41% done`, each stage on its own clock. The audio
+  length comes from yt-dlp or, for a local file, from `ffprobe` when it is installed; the
+  percentage is reported on faster-whisper only (the other backends do not say how far they
+  are). The lines come from a timer, so they show that the process is alive, not that it is
+  advancing. stdout is unchanged.
+- **SKILL.md: run the transcription in the background.** Nothing is cached until the command
+  finishes, so a command timeout that stops it partway loses the download and the work. The
+  skill now tells the agent to run it in the background (or with the longest timeout the tool
+  allows), not to start a second run of the same source, when to report a run that looks
+  stuck, and what to do on a platform with no background execution (hand the user the command
+  to run in their own terminal).
+- **`correct.py prepare`, `correct.py finish`, `apply --usage`.** One call now covers what took
+  several: `prepare` transcribes (or hits the cache), checks for a correction, writes the
+  name-spelling reference and returns the check string for the digest reader; `apply --usage` also
+  records what the correction used and returns that string; `finish` records the digest's usage and
+  acknowledges the retention notice. A first summary with a correction runs 3 script commands
+  instead of 7.
+
+### Changed
+
+- **SKILL.md is about 40% smaller** (38 KB to 22 KB). What only some requests need moved to
+  `references/` (frames, subtitles, local Ollama, cache management, custom templates and
+  translation, troubleshooting, feedback); SKILL.md says when to read which. The untrusted-content,
+  output-path, install-consent and name-correction rules stay in SKILL.md. If you copy the skill by
+  hand, copy the whole folder.
+- `correct.py apply` and `correct.py ollama` print one more field, `digest_tail`. Every existing
+  subcommand and flag still works, so an agent holding the older SKILL.md is not affected.
+
 ## [1.1.0] - 2026-12-15
 
 First-run fixes from an install on a CPU-only Linux VM (Muse).

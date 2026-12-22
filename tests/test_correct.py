@@ -423,7 +423,8 @@ def test_missing_transcript_keeps_json_contract(tmp_path, monkeypatch, capsys):
     rc, out = _run("check", str(d), monkeypatch=monkeypatch, capsys=capsys)
     assert rc == 0 and out == {"status": "skip", "reason": "no_transcript"}
     rc, out = _run("apply", str(d), "--edits", "-", "--model", "m", stdin="[]", monkeypatch=monkeypatch, capsys=capsys)
-    assert rc == 0 and out == {"corrected_path": None, "reason": "no_transcript"}
+    assert rc == 0 and out == {"corrected_path": None, "reason": "no_transcript",
+                               "digest_tail": None}
 
 
 def test_unreadable_edits_file(tmp_path, monkeypatch, capsys):
@@ -431,7 +432,8 @@ def test_unreadable_edits_file(tmp_path, monkeypatch, capsys):
     d = _entry(tmp_path)
     rc, out = _run("apply", str(d), "--edits", str(tmp_path / "nope.json"), "--model", "m",
                    monkeypatch=monkeypatch, capsys=capsys)
-    assert rc == 0 and out == {"corrected_path": None, "reason": "edits_unreadable"}
+    assert rc == 0 and out == {"corrected_path": None, "reason": "edits_unreadable",
+                               "digest_tail": co._tail(d / "transcript.txt")}
 
 
 @pytest.mark.parametrize("junk", ['{"key": [], "corrected_sha256": "x"}', "[1, 2]", '{"key": "s"}'])
@@ -647,7 +649,8 @@ def test_ollama_no_transcript_and_cache(tmp_path, monkeypatch, capsys):
     d = tmp_path / "e"
     d.mkdir()
     rc, out = _run("ollama", str(d), "--model", "m", monkeypatch=monkeypatch, capsys=capsys)
-    assert rc == 0 and out == {"corrected_path": None, "reason": "no_transcript"}
+    assert rc == 0 and out == {"corrected_path": None, "reason": "no_transcript",
+                               "digest_tail": None}
     d2 = _entry(tmp_path)
     _run("apply", str(d2), "--edits", "-", "--model", "x", stdin=EDITS, monkeypatch=monkeypatch, capsys=capsys)
 
@@ -762,10 +765,12 @@ def test_unsupported_language_is_skipped_everywhere(tmp_path, monkeypatch, capsy
     assert rc == 0 and out == {"status": "skip", "reason": "unsupported_language"}
     rc, out = _run("apply", str(d), "--edits", "-", "--model", "m", stdin=EDITS,
                    monkeypatch=monkeypatch, capsys=capsys)
-    assert rc == 0 and out == {"corrected_path": None, "reason": "unsupported_language"}
+    assert rc == 0 and out == {"corrected_path": None, "reason": "unsupported_language",
+                               "digest_tail": co._tail(d / "transcript.txt")}
     monkeypatch.setattr(co.digest, "call_ollama_chat", lambda *a, **k: EDITS)
     rc, out = _run("ollama", str(d), "--model", "m", monkeypatch=monkeypatch, capsys=capsys)
-    assert rc == 0 and out == {"corrected_path": None, "reason": "unsupported_language"}
+    assert rc == 0 and out == {"corrected_path": None, "reason": "unsupported_language",
+                               "digest_tail": co._tail(d / "transcript.txt")}
     assert not co.transcribe.derived_file(d, "corrected").exists()
     assert not co.transcribe.derived_file(d, "corrections").exists()
 
@@ -784,7 +789,8 @@ def test_ollama_total_parse_failure_stores_nothing(tmp_path, monkeypatch, capsys
     d = _entry(tmp_path)
     monkeypatch.setattr(co.digest, "call_ollama_chat", lambda *a, **k: "sorry, no list")
     rc, out = _run("ollama", str(d), "--model", "m", monkeypatch=monkeypatch, capsys=capsys)
-    assert rc == 0 and out == {"corrected_path": None, "reason": "no_edit_list"}
+    assert rc == 0 and out == {"corrected_path": None, "reason": "no_edit_list",
+                               "digest_tail": co._tail(d / "transcript.txt")}
     assert not co.transcribe.derived_file(d, "corrected").exists()
     assert not co.transcribe.derived_file(d, "corrections").exists()
 
@@ -935,7 +941,8 @@ def test_ollama_correction_records_usage_even_without_an_edit_list(tmp_path, mon
         return "sorry, no list"
     monkeypatch.setattr(co.digest, "call_ollama_chat", chat)
     rc, out = _run("ollama", str(d), "--model", "m", monkeypatch=monkeypatch, capsys=capsys)
-    assert out == {"corrected_path": None, "reason": "no_edit_list"}
+    assert out == {"corrected_path": None, "reason": "no_edit_list",
+                   "digest_tail": co._tail(d / "transcript.txt")}
     assert json.loads((d / "usage.jsonl").read_text(encoding="utf-8"))["input"] == 10
 
 

@@ -395,6 +395,8 @@ def run_eval(samples, backend, model=None, options=None, repeat=1, conv=None):
                 str(clip), backend, language=s.get("language"), model=model,
                 want_segments=True, **(options or {}))
             scored = score_sample(reference, res, conv)
+            # wall-clock of the backend call, so a run can be compared on speed too
+            scored["backend_seconds"] = res.get("backend_seconds")
             scored["texts"] = {  # kept so `rescore` can re-run the metrics without re-transcribing
                 "raw": res["raw_text"], "post": res["text"],
                 "srt": ("".join(x["text"] for x in res["display_segments"])
@@ -615,6 +617,8 @@ def cmd_rescore(args):
             res = {"raw_text": t["raw"], "text": t["post"],
                    "display_segments": [{"start": 0, "end": 0, "text": t["srt"]}] if t["srt"] else None}
             s["runs"][k] = {**score_sample(reference, res, conv), "texts": t}
+            if "backend_seconds" in run:   # the speed a run measured is not a score: keep it
+                s["runs"][k]["backend_seconds"] = run["backend_seconds"]
     doc["label"] = f"{doc['label']}-rescored"
     doc["thresholds"] = {k: globals()[k] for k in THRESHOLD_KEYS}
     out_dir = Path(args.out) if args.out else Path(args.result).parent

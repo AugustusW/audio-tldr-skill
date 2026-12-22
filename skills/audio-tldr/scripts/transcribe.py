@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
@@ -1558,7 +1559,130 @@ def _parse_openai_whisper_json(json_path: Path):
     return out or None
 
 
-def _run_backend(backend, audio_path, language, model_name=None, want_segments=False):
+# ── Progress lines for long runs ────────────────────────────────────
+# A run can outlast the caller's command timeout, and nothing is cached until
+# it finishes. These stderr lines show an agent (or a person) that the process
+# is still alive and how long it has been at it. They come from a timer, so
+# they do not prove the backend is advancing; only `% done` does.
+PROGRESS_PREFIX = "transcribing: "
+DOWNLOAD_PREFIX = "downloading: "
+PROGRESS_INTERVAL = 30  # seconds between lines; a run shorter than this prints none
+# (one timer spans both stages, so a short stage can still get a line)
+PROBE_TIMEOUT = 10
+
+
+def progress_line(elapsed, audio_seconds=None, position=None, prefix=PROGRESS_PREFIX) -> str:
+    m, s = divmod(int(elapsed), 60)
+    parts = [f"{m}m{s:02d}s elapsed"]
+    if audio_seconds:
+        parts.append(f"audio {max(1, round(audio_seconds / 60))} min")
+        if position:
+            # never 100: the run is still going while this line is printed
+            parts.append(f"{min(99, int(position / audio_seconds * 100))}% done")
+    return prefix + ", ".join(parts)
+
+
+class Progress:
+    """Prints progress_line() to stderr every `interval` seconds until stopped.
+    `stage()` starts the next step (download, then transcription) with its own
+    clock. `report(position)` is for a backend that knows how far into the
+    audio it is; the others get elapsed time and the audio's length only.
+    Purely informational: nothing here may fail the run."""
+
+    def __init__(self, prefix=PROGRESS_PREFIX, audio_seconds=None, interval=None):
+        self.interval = PROGRESS_INTERVAL if interval is None else interval
+        self._done = threading.Event()
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self._started = False
+        self.stage(prefix, audio_seconds)
+
+    def stage(self, prefix, audio_seconds=None):
+        self.prefix = prefix
+        self.audio_seconds = audio_seconds
+        self.position = None
+        self.t0 = time.monotonic()
+
+    def report(self, position):
+        self.position = position
+
+    def _run(self):
+        while not self._done.wait(self.interval):
+            try:
+                print(progress_line(time.monotonic() - self.t0, self.audio_seconds,
+                                    self.position, self.prefix),
+                      file=sys.stderr, flush=True)
+            except Exception:   # a closed stderr must not take the run down
+                return
+
+    def start(self):
+        try:
+            self.thread.start()
+            self._started = True
+        except RuntimeError:    # no thread to spare: run without progress lines
+            pass
+        return self
+
+    def stop(self):
+        self._done.set()
+        if self._started:
+            self.thread.join(timeout=5)
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.stop()
+        return False
+
+
+_active_progress = None  # the Progress of the run in flight, if any
+
+
+def probe_seconds(path):
+    """Length of a local media file via ffprobe, or None. Only feeds the
+    progress lines, so every failure is silent."""
+    if not shutil.which("ffprobe"):
+        return None
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "default=noprint_wrappers=1:nokey=1", str(path)],
+            capture_output=True, text=True, timeout=PROBE_TIMEOUT)
+        return float(r.stdout.strip()) if r.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+# ── Backend tuning for measurements ─────────────────────────────────
+# Reachable only through transcribe_audio(**options), i.e. scripts/asr_eval.py
+# --option KEY=VALUE. main() passes none, so users get the library defaults
+# until a measurement says a different default is better.
+FASTER_WHISPER_MODEL_OPTIONS = {"device": str, "compute_type": str, "cpu_threads": int}
+FASTER_WHISPER_CALL_OPTIONS = {"vad_filter": bool, "condition_on_previous_text": bool,
+                               "batch_size": int}
+
+
+def check_options(backend, options) -> None:
+    """Raise TypeError for an option the backend would ignore or misread, so a
+    measurement can never be labelled with a setting that did not apply."""
+    if backend != "faster-whisper":
+        raise TypeError(f"{backend} takes no transcription options: {sorted(options)}")
+    known = {**FASTER_WHISPER_MODEL_OPTIONS, **FASTER_WHISPER_CALL_OPTIONS}
+    unknown = sorted(set(options) - set(known))
+    if unknown:
+        raise TypeError(f"unsupported transcription options: {unknown}")
+    for key, value in options.items():
+        if type(value) is not known[key]:   # exact: True must not pass as a count
+            raise TypeError(f"{key} must be {known[key].__name__}, got {value!r}")
+    if "batch_size" in options:
+        if options["batch_size"] < 1:
+            raise TypeError("batch_size must be at least 1")
+        if "condition_on_previous_text" in options:
+            raise TypeError("condition_on_previous_text is not used by the batched pipeline")
+
+
+def _run_backend(backend, audio_path, language, model_name=None, want_segments=False,
+                 options=None):
     """Returns (text, duration, language, segments). `segments` is a list of
     {start, end, text} dicts when the backend produced them (only attempted
     when want_segments is True), or None otherwise — None means "this backend
@@ -1583,10 +1707,21 @@ def _run_backend(backend, audio_path, language, model_name=None, want_segments=F
         return r["text"].strip(), dur, r.get("language", language or ""), segments
     if backend == "faster-whisper":
         from faster_whisper import WhisperModel
-        model = WhisperModel(model_id)
-        raw_segments, info = model.transcribe(audio_path, language=language,
-                                              initial_prompt=zh_prompt)
-        segs = list(raw_segments)
+        opts = options or {}
+        model = WhisperModel(model_id, **{k: opts[k] for k in FASTER_WHISPER_MODEL_OPTIONS
+                                          if k in opts})
+        runner = model
+        if "batch_size" in opts:
+            from faster_whisper import BatchedInferencePipeline
+            runner = BatchedInferencePipeline(model=model)
+        raw_segments, info = runner.transcribe(
+            audio_path, language=language, initial_prompt=zh_prompt,
+            **{k: opts[k] for k in FASTER_WHISPER_CALL_OPTIONS if k in opts})
+        segs = []
+        for s in raw_segments:   # a generator: each segment arrives as it is decoded
+            segs.append(s)
+            if _active_progress is not None:
+                _active_progress.report(s.end)
         text = " ".join(s.text.strip() for s in segs)
         dur = segs[-1].end if segs else 0.0
         segments = None
@@ -1640,17 +1775,18 @@ def _run_backend(backend, audio_path, language, model_name=None, want_segments=F
 def transcribe_audio(audio_path, backend, language=None, model=None,
                      want_segments=False, **options):
     """Transcription plus the post-processing main() caches, as one call, so
-    scripts/asr_eval.py measures exactly what users get. `options` is where
-    backend tuning (VAD, prompt carry-over, hotwords) arrives in v1.0 ③."""
+    scripts/asr_eval.py measures exactly what users get. `options` is backend
+    tuning for measurements (see check_options); main() never passes any."""
     if options:
-        raise TypeError(f"unsupported transcription options: {sorted(options)}")
+        check_options(backend, options)
     t0 = time.monotonic()
     # mlx-whisper / faster-whisper hand over segments for free, and the cached
     # transcript is written one segment per line; whisper-cpp / openai-whisper
     # already emit one line per segment in their .txt.
     ask = want_segments or backend in ("mlx-whisper", "faster-whisper")
     raw_text, duration, lang, segments = _run_backend(
-        backend, audio_path, language, model, want_segments=ask)
+        backend, audio_path, language, model, want_segments=ask,
+        **({"options": options} if options else {}))
     backend_seconds = round(time.monotonic() - t0, 2)
     t1 = time.monotonic()
     collapsed = _collapse_repetitions(raw_text)
@@ -1811,19 +1947,24 @@ def main(argv=None):
     if not args.model and not os.environ.get("AUDIO_TLDR_MODEL") and _cpu_only(backend, _hardware()):
         print(f"note: {CPU_ONLY_NOTE}", file=sys.stderr)
 
+    global _active_progress
     title = Path(args.source).stem
     audio_path = args.source
+    audio_seconds = None
     tmpdir = None
     kept_audio = None
     media_url = None
     context = None
     dl_t0 = time.monotonic()
+    progress = Progress(DOWNLOAD_PREFIX if is_url(args.source) else PROGRESS_PREFIX)
     try:
+        _active_progress = progress.start()
         if is_url(args.source):
             tmpdir = tempfile.mkdtemp(prefix="audio-tldr-dl-")
             try:
                 audio_path, title, info = download_audio(args.source, Path(tmpdir))
                 context = ytdlp_context(info)
+                audio_seconds = info.get("duration")
             except DownloadError:
                 resolved = resolve_apple_podcast(args.source)
                 if resolved is None:
@@ -1834,12 +1975,17 @@ def main(argv=None):
                 print("note: Apple Podcasts extractor failed; falling back to the "
                       "episode's public media URL (cache identity stays on the Apple link)",
                       file=sys.stderr)
-                audio_path, dl_title, _ = download_audio(media_url, Path(tmpdir))
+                audio_path, dl_title, dl_info = download_audio(media_url, Path(tmpdir))
                 title = ep_title or dl_title
+                audio_seconds = dl_info.get("duration")
         # Download wall-clock (URL sources only; includes the Apple-fallback retry).
         download_seconds = round(time.monotonic() - dl_t0, 2) if tmpdir else None
+        if not isinstance(audio_seconds, (int, float)) or audio_seconds <= 0:
+            audio_seconds = probe_seconds(audio_path)
+        progress.stage(PROGRESS_PREFIX, audio_seconds)
         res = transcribe_audio(audio_path, backend, args.language, args.model,
                                want_segments=want_segments)
+        progress.stop()
         text, duration, lang, segments = (
             res["raw_text"], res["duration"], res["language"], res["segments"])
         # Wall-clock of the transcription call only (download/NAS-style side steps
@@ -1873,6 +2019,8 @@ def main(argv=None):
         print(f"backend {backend} failed: {e}", file=sys.stderr)
         return 2
     finally:
+        progress.stop()
+        _active_progress = None
         if tmpdir:
             shutil.rmtree(tmpdir, ignore_errors=True)
 

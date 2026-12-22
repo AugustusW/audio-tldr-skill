@@ -37,7 +37,7 @@ jobs:
 
   cache-windows:
     # os.replace / os.utime / file encodings behave differently on Windows,
-    # and the cache must survive upgrades there too. Only the cache tests run.
+    # and the cache must survive upgrades there too. Only the tests named below run.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -48,3 +48,5 @@ jobs:
       - run: python -m pytest tests/test_correct.py -q -k crlf
       # stdout must be UTF-8 even when the console code page is not
       - run: python -m pytest tests/test_transcribe.py -q -k legacy_code_page
+      # prepare starts child processes and reads their stdout through a pipe
+      - run: python -m pytest tests/test_steps.py -q
