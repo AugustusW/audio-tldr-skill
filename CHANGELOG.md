@@ -4,7 +4,9 @@ All notable changes to this project are documented here. **Every release bumps `
 `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` (kept identical) and adds an
 entry below.**
 
-## [Unreleased]
+## [1.2.0] - 2026-12-22
+
+Less for the agent to load and run, and visible progress on long transcriptions.
 
 ### Added
 
