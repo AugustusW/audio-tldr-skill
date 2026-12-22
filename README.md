@@ -201,10 +201,10 @@ said.
 ### CPU-only Linux VMs (e.g. Muse)
 
 Agents that run in a small cloud VM, such as Muse, have no GPU. A first install on Muse
-(1.5 vCPU, 6 GB RAM, Python 3.12, 2026-12-15) ran into the following. In the next release (see
-[CHANGELOG](./CHANGELOG.md), Unreleased) `requirements.txt` pins `av<19`, the certificate
+(1.5 vCPU, 6 GB RAM, Python 3.12, 2026-12-15) ran into the following. Since 1.1.0 (see
+[CHANGELOG](./CHANGELOG.md)) `requirements.txt` pins `av<19`, the certificate
 hint and the short-link cache are code fixes, and the model and screenshot items are guidance
-in SKILL.md and `--doctor`:
+in the skill's instructions (SKILL.md, `references/frames.md`) and `--doctor`:
 
 - **Install into a venv** inside the skill folder:
   `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt`, then run
@@ -347,13 +347,25 @@ Two phases, deliberately separated:
    the best available whisper backend, and caches `transcript.txt` + `meta.json` under
    `~/.cache/audio-tldr/<sha256>/`. For URL sources it also keeps the source's own details
    (title, channel, description, chapters, tags) in `context.json`, from the metadata it
-   fetched anyway.
+   fetched anyway. Nothing is cached until the run finishes, so a run that is cut off starts
+   over. A download or a transcription that takes longer than 30 seconds prints a line on
+   stderr every 30 seconds (`downloading: 1m00s elapsed`, then
+   `transcribing: 2m30s elapsed, audio 96 min, 41% done`; the percentage only on
+   faster-whisper). The lines show the process is alive, and SKILL.md tells the agent to run
+   it in the background.
 2. **Digest** — the agent reads the cached transcript and produces takeaways, a summary, and
    (for long content) an approximate timeline. If your request didn't say how to digest, it
    asks first — in plain conversational text, never a clickable menu, so it works over
    plain-text messaging channels too. Every digest is also saved to the output folder
    (default `./audio-tldr-output/`) as `<title>-<date>-<style>.md` (or `.html`).
    Re-digesting with a different focus skips phase 1 entirely.
+
+The agent makes few calls around those phases: `correct.py prepare` transcribes (or hits the cache)
+and returns everything the digest needs, `correct.py apply` checks and applies the proposed
+corrections, and `correct.py finish` records token usage. SKILL.md holds what every run follows;
+what only some requests need (frames, subtitles, local Ollama, cache management, custom templates,
+troubleshooting) is in `references/` and is read when a request calls for it. **Copy the whole
+`audio-tldr` folder when you install by hand, not SKILL.md alone.**
 
 ## Privacy
 
@@ -615,7 +627,7 @@ Environment variables:
 ```bash
 git clone https://github.com/AugustusW/audio-tldr-skill.git
 cd audio-tldr-skill
-python3 -m pytest tests/   # 727 unit tests, no network or model needed
+python3 -m pytest tests/   # 807 unit tests, no network or model needed
 ```
 
 Transcription quality is measured with `scripts/asr_eval.py` (needs `opencc`, `ffmpeg`, and a
@@ -662,7 +674,7 @@ Not covered: the scripts' command-line flags and output fields, built-in templat
 
 ## Status
 
-v1.1.0 ([CHANGELOG](./CHANGELOG.md)) — core logic is covered by 727 offline unit tests (yt-dlp,
+v1.1.0 ([CHANGELOG](./CHANGELOG.md)) — core logic is covered by 807 offline unit tests (yt-dlp,
 whisper backends, cache, OpenCC, ffmpeg/ffprobe frame extraction, and the Ollama HTTP endpoint
 are mocked; no network or models needed). The full flow has been manually verified (2026-07-19:
 real YouTube download, transcription, cached re-digest, Chinese conversion, `--keep-audio`,

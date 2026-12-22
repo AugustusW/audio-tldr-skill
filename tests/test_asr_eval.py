@@ -232,6 +232,27 @@ def test_run_pipeline_end_to_end_with_a_stub_backend(tmp_path, monkeypatch, caps
     assert "private" in capsys.readouterr().err  # told the private set is absent
 
 
+def test_run_records_how_long_the_backend_took_and_which_options_it_got(tmp_path, monkeypatch):
+    _make_sample(tmp_path / "public")
+    monkeypatch.setattr(ev, "PUBLIC_DIR", tmp_path / "public")
+    monkeypatch.setattr(ev, "PRIVATE_DIR", tmp_path / "nope")
+    monkeypatch.setattr(ev, "char_converter", lambda: CONV)
+    got = []
+    def stub(path, backend, language=None, model=None, want_segments=False, **options):
+        got.append(options)
+        return {"raw_text": "今天", "text": "今天", "display_segments": None,
+                "backend_seconds": 12.34}
+    monkeypatch.setattr(ev.transcribe, "transcribe_audio", stub)
+    out = tmp_path / "results"
+    assert ev.main(["run", "--samples", "all", "--backend", "faster-whisper", "--label", "t",
+                    "--option", "compute_type=int8", "--option", "batch_size=8",
+                    "--option", "vad_filter=false", "--out", str(out)]) == 0
+    doc = json.loads(next(out.glob("*-t.json")).read_text(encoding="utf-8"))
+    assert doc["samples"]["s1"]["runs"][0]["backend_seconds"] == 12.34
+    assert got == [{"compute_type": "int8", "batch_size": 8, "vad_filter": False}]
+    assert doc["options"] == got[0]
+
+
 def test_acquire_clip_names_the_fields_to_fix_when_the_url_is_dead(tmp_path, monkeypatch):
     d = tmp_path / "s"
     d.mkdir()
@@ -320,6 +341,25 @@ def test_rescore_recomputes_from_stored_texts(tmp_path, monkeypatch):
     assert ev.main(["rescore", str(src), "--out", str(tmp_path / "out")]) == 0
     new = json.loads(next((tmp_path / "out").glob("*-x-rescored.json")).read_text(encoding="utf-8"))
     assert new["samples"]["s1"]["runs"][0]["post"]["name_recall"] == 1.0
+
+
+def test_rescore_keeps_the_speed_a_run_measured(tmp_path, monkeypatch):
+    """Rescored files are the baselines later runs are compared with."""
+    _make_sample(tmp_path / "public")
+    monkeypatch.setattr(ev, "PUBLIC_DIR", tmp_path / "public")
+    monkeypatch.setattr(ev, "PRIVATE_DIR", tmp_path / "nope")
+    monkeypatch.setattr(ev, "char_converter", lambda: CONV)
+    texts = {"raw": "今天", "post": "今天", "srt": None}
+    doc = {"label": "x", "backend": "faster-whisper", "samples": {"s1": {
+        "reference_sha256": "r", "audio_sha256": "a",
+        "runs": [{"texts": texts, "backend_seconds": 12.34}, {"texts": texts}]}}}
+    src = tmp_path / "x.json"
+    src.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    assert ev.main(["rescore", str(src), "--out", str(tmp_path / "out")]) == 0
+    runs = json.loads(next((tmp_path / "out").glob("*-x-rescored.json")).read_text(
+        encoding="utf-8"))["samples"]["s1"]["runs"]
+    assert runs[0]["backend_seconds"] == 12.34
+    assert "backend_seconds" not in runs[1]     # an older file has none: nothing is invented
 
 
 def test_bootstrap_is_reproducible():

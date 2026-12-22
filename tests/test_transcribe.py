@@ -1936,3 +1936,322 @@ def test_doctor_checker_warning_considers_other_interpreters():
     others = [{"path": "/v/py", "module_backend": True, "pypinyin": True, "jellyfish": True}]
     assert transcribe.CHECKER_FIX not in transcribe._doctor_warnings(
         _info(pypinyin=False, jellyfish=False, other_interpreters=others))
+
+
+# ── progress lines for long runs ─────────────────────────────────────
+
+def test_progress_line_states_elapsed_audio_length_and_share():
+    line = transcribe.progress_line(150, audio_seconds=5760, position=2361.6)
+    assert line == "transcribing: 2m30s elapsed, audio 96 min, 41% done"
+
+
+def test_progress_line_leaves_out_what_it_does_not_know():
+    assert transcribe.progress_line(45) == "transcribing: 0m45s elapsed"
+    assert transcribe.progress_line(3700, audio_seconds=600) == \
+        "transcribing: 61m40s elapsed, audio 10 min"
+    # a position without a length to compare it to says nothing
+    assert transcribe.progress_line(45, position=30.0) == "transcribing: 0m45s elapsed"
+    # backends can report an end time past the probed length
+    assert transcribe.progress_line(45, audio_seconds=60, position=61.0).endswith("99% done")
+
+
+def _wait_for(predicate, timeout=5.0):
+    import time
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if predicate():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def test_progress_prints_while_the_work_runs_and_stops_after(capsys):
+    seen = []
+    with transcribe.Progress(audio_seconds=600, interval=0.01) as p:
+        p.report(300.0)
+        assert _wait_for(lambda: seen.append(capsys.readouterr().err) or
+                         any("50% done" in s for s in seen))
+    assert not p.thread.is_alive()
+    # joined first: a read can land between a line and its newline
+    assert all(line.startswith(transcribe.PROGRESS_PREFIX)
+               for line in "".join(seen).splitlines())
+
+
+def test_progress_stops_when_the_work_raises():
+    with pytest.raises(RuntimeError):
+        with transcribe.Progress(interval=0.01) as p:
+            raise RuntimeError("backend died")
+    assert not p.thread.is_alive()
+
+
+def test_progress_is_silent_on_a_run_shorter_than_the_interval(monkeypatch, tmp_path, capsys):
+    _fake_transcription(monkeypatch, tmp_path)
+    assert transcribe.main(["https://youtu.be/quickone"]) == 0
+    assert transcribe.PROGRESS_PREFIX not in capsys.readouterr().err
+
+
+def test_main_gives_progress_the_length_the_download_reported(monkeypatch, tmp_path, capsys):
+    _fake_transcription(monkeypatch, tmp_path)
+
+    def fake_download(url, workdir):
+        p = workdir / "t.mp3"
+        p.write_bytes(b"audio-bytes")
+        return str(p), "Fake Title", {"title": "Fake Title", "duration": 5760}
+
+    monkeypatch.setattr(transcribe, "download_audio", fake_download)
+    seen = {}
+
+    def backend(b, a, l, m=None, want_segments=False):
+        seen["audio_seconds"] = transcribe._active_progress.audio_seconds
+        return "hello", 12.3, "en", None
+
+    monkeypatch.setattr(transcribe, "_run_backend", backend)
+    assert transcribe.main(["https://youtu.be/lengthknown"]) == 0
+    assert seen["audio_seconds"] == 5760
+    assert transcribe._active_progress is None      # nothing left running
+
+
+def test_main_probes_a_local_file_for_its_length(monkeypatch, tmp_path, capsys):
+    _fake_transcription(monkeypatch, tmp_path)
+    clip = tmp_path / "meeting.m4a"
+    clip.write_bytes(b"x")
+    monkeypatch.setattr(transcribe, "probe_seconds", lambda path: 1800.0)
+    seen = {}
+
+    def backend(b, a, l, m=None, want_segments=False):
+        seen["audio_seconds"] = transcribe._active_progress.audio_seconds
+        return "hello", 12.3, "en", None
+
+    monkeypatch.setattr(transcribe, "_run_backend", backend)
+    assert transcribe.main([str(clip)]) == 0
+    assert seen["audio_seconds"] == 1800.0
+
+
+def test_probe_seconds_is_none_when_ffprobe_is_missing_or_fails(monkeypatch):
+    monkeypatch.setattr(transcribe.shutil, "which", lambda name: None)
+    assert transcribe.probe_seconds("/tmp/x.mp3") is None
+    monkeypatch.setattr(transcribe.shutil, "which", lambda name: "/usr/bin/ffprobe")
+
+    def run(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="bad file")
+    monkeypatch.setattr(transcribe.subprocess, "run", run)
+    assert transcribe.probe_seconds("/tmp/x.mp3") is None
+
+    def run_ok(cmd, **kw):
+        return subprocess.CompletedProcess(cmd, 0, stdout="1234.56\n", stderr="")
+    monkeypatch.setattr(transcribe.subprocess, "run", run_ok)
+    assert transcribe.probe_seconds("/tmp/x.mp3") == 1234.56
+
+    def run_boom(cmd, **kw):
+        raise subprocess.TimeoutExpired(cmd, 10)
+    monkeypatch.setattr(transcribe.subprocess, "run", run_boom)
+    assert transcribe.probe_seconds("/tmp/x.mp3") is None
+
+
+def test_faster_whisper_reports_how_far_it_has_read(monkeypatch):
+    import types
+    from collections import namedtuple
+    Segment = namedtuple("Segment", ["start", "end", "text"])
+    Info = namedtuple("Info", ["language"])
+    fake = types.ModuleType("faster_whisper")
+
+    class FakeModel:
+        def __init__(self, model_id):
+            pass
+
+        def transcribe(self, audio_path, language=None, initial_prompt=None):
+            return iter([Segment(0.0, 1.5, " hi"), Segment(1.5, 3.0, " there")]), Info("en")
+    fake.WhisperModel = FakeModel
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake)
+    positions = []
+
+    class Spy:
+        def report(self, position):
+            positions.append(position)
+    monkeypatch.setattr(transcribe, "_active_progress", Spy())
+    transcribe._run_backend("faster-whisper", "/tmp/x.mp3", None)
+    assert positions == [1.5, 3.0]
+    # and with nobody listening it still transcribes
+    monkeypatch.setattr(transcribe, "_active_progress", None)
+    assert transcribe._run_backend("faster-whisper", "/tmp/x.mp3", None)[0] == "hi there"
+
+
+def test_a_run_survives_when_the_progress_thread_cannot_start(monkeypatch):
+    def no_thread(self):
+        raise RuntimeError("can't start new thread")
+    monkeypatch.setattr(transcribe.threading.Thread, "start", no_thread)
+    with transcribe.Progress(interval=0.01) as p:
+        p.report(1.0)
+    p.stop()        # stopping twice, never started: still no error
+
+
+def test_main_prints_download_lines_then_transcription_lines(monkeypatch, tmp_path, capsys):
+    """Both stages get lines, each with its own clock and its own word."""
+    _fake_transcription(monkeypatch, tmp_path)
+    monkeypatch.setattr(transcribe, "PROGRESS_INTERVAL", 0.01)
+    err = []
+
+    def saw(prefix):
+        return _wait_for(lambda: err.append(capsys.readouterr().err) or
+                         any(l.startswith(prefix) for l in "".join(err).splitlines()))
+
+    def slow_download(url, workdir):
+        assert saw(transcribe.DOWNLOAD_PREFIX)
+        p = workdir / "t.mp3"
+        p.write_bytes(b"audio-bytes")
+        return str(p), "Fake Title", {"title": "Fake Title", "duration": 600}
+
+    def slow_backend(b, a, l, m=None, want_segments=False):
+        err.clear()
+        assert saw(transcribe.PROGRESS_PREFIX + "0m00s elapsed, audio 10 min")
+        return "hello", 12.3, "en", None
+
+    monkeypatch.setattr(transcribe, "download_audio", slow_download)
+    monkeypatch.setattr(transcribe, "_run_backend", slow_backend)
+    assert transcribe.main(["https://youtu.be/twostages"]) == 0
+
+
+def test_a_local_file_never_prints_download_lines(monkeypatch, tmp_path, capsys):
+    _fake_transcription(monkeypatch, tmp_path)
+    monkeypatch.setattr(transcribe, "PROGRESS_INTERVAL", 0.01)
+    first = []
+    # the probe runs before the transcription stage is entered
+    monkeypatch.setattr(transcribe, "probe_seconds",
+                        lambda path: first.append(transcribe._active_progress.prefix))
+    clip = tmp_path / "meeting.m4a"
+    clip.write_bytes(b"x")
+    err = []
+
+    def slow_backend(b, a, l, m=None, want_segments=False):
+        assert _wait_for(lambda: err.append(capsys.readouterr().err) or
+                         transcribe.PROGRESS_PREFIX in "".join(err))
+        return "hello", 12.3, "en", None
+
+    monkeypatch.setattr(transcribe, "_run_backend", slow_backend)
+    assert transcribe.main([str(clip)]) == 0
+    assert transcribe.DOWNLOAD_PREFIX not in "".join(err) + capsys.readouterr().err
+    assert first == [transcribe.PROGRESS_PREFIX]
+
+
+def test_each_stage_counts_from_its_own_start():
+    import time
+    p = transcribe.Progress(transcribe.DOWNLOAD_PREFIX, interval=3600)
+    p.report(5.0)
+    p.t0 -= 600                                  # ten minutes of download
+    p.stage(transcribe.PROGRESS_PREFIX, audio_seconds=1200)
+    assert time.monotonic() - p.t0 < 5
+    assert (p.prefix, p.audio_seconds, p.position) == (transcribe.PROGRESS_PREFIX, 1200, None)
+
+
+def test_the_apple_fallback_download_also_reports_its_length(monkeypatch, tmp_path, capsys):
+    _fake_transcription(monkeypatch, tmp_path)
+    calls = []
+
+    def download(url, workdir):
+        calls.append(url)
+        if len(calls) == 1:
+            raise transcribe.DownloadError("extractor failed")
+        p = workdir / "t.mp3"
+        p.write_bytes(b"audio-bytes")
+        return str(p), "ep", {"duration": 2400}
+
+    monkeypatch.setattr(transcribe, "download_audio", download)
+    monkeypatch.setattr(transcribe, "resolve_apple_podcast",
+                        lambda url: ("https://cdn.example/ep.mp3", "Episode", {}))
+    seen = {}
+
+    def backend(b, a, l, m=None, want_segments=False):
+        seen["audio_seconds"] = transcribe._active_progress.audio_seconds
+        return "hello", 12.3, "en", None
+
+    monkeypatch.setattr(transcribe, "_run_backend", backend)
+    assert transcribe.main(["https://podcasts.apple.com/tw/podcast/x/id1?i=2"]) == 0
+    assert seen["audio_seconds"] == 2400
+
+
+# ── faster-whisper tuning, reachable only through transcribe_audio(**options) ──
+
+def _fake_faster_whisper(monkeypatch, seen):
+    import types
+    from collections import namedtuple
+    Segment = namedtuple("Segment", ["start", "end", "text"])
+    Info = namedtuple("Info", ["language"])
+    fake = types.ModuleType("faster_whisper")
+
+    class FakeModel:
+        def __init__(self, model_id, **kw):
+            seen["model_kw"] = kw
+
+        def transcribe(self, audio_path, language=None, initial_prompt=None, **kw):
+            seen["by"], seen["transcribe_kw"] = "model", kw
+            return iter([Segment(0.0, 1.5, " hi")]), Info("en")
+
+    class FakeBatched:
+        def __init__(self, model):
+            seen["wrapped"] = type(model).__name__
+
+        def transcribe(self, audio_path, language=None, initial_prompt=None, **kw):
+            seen["by"], seen["transcribe_kw"] = "batched", kw
+            return iter([Segment(0.0, 1.5, " hi")]), Info("en")
+    fake.WhisperModel = FakeModel
+    fake.BatchedInferencePipeline = FakeBatched
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake)
+
+
+def test_faster_whisper_without_options_is_called_exactly_as_before(monkeypatch):
+    seen = {}
+    _fake_faster_whisper(monkeypatch, seen)
+    transcribe._run_backend("faster-whisper", "/tmp/x.mp3", None)
+    assert seen == {"model_kw": {}, "by": "model", "transcribe_kw": {}}
+
+
+def test_faster_whisper_options_go_to_the_model_or_to_the_call(monkeypatch):
+    seen = {}
+    _fake_faster_whisper(monkeypatch, seen)
+    transcribe._run_backend(
+        "faster-whisper", "/tmp/x.mp3", None,
+        options={"device": "cpu", "compute_type": "int8", "cpu_threads": 4,
+                 "vad_filter": True, "condition_on_previous_text": False})
+    assert seen["model_kw"] == {"device": "cpu", "compute_type": "int8", "cpu_threads": 4}
+    assert seen["by"] == "model"
+    assert seen["transcribe_kw"] == {"vad_filter": True, "condition_on_previous_text": False}
+
+
+def test_batch_size_switches_to_the_batched_pipeline(monkeypatch):
+    seen = {}
+    _fake_faster_whisper(monkeypatch, seen)
+    text, *_ = transcribe._run_backend(
+        "faster-whisper", "/tmp/x.mp3", None,
+        options={"compute_type": "int8", "batch_size": 8, "vad_filter": True})
+    assert text == "hi"
+    assert seen["by"] == "batched" and seen["wrapped"] == "FakeModel"
+    assert seen["model_kw"] == {"compute_type": "int8"}
+    assert seen["transcribe_kw"] == {"batch_size": 8, "vad_filter": True}
+
+
+@pytest.mark.parametrize("backend,options", [
+    ("faster-whisper", {"vad": True}),                       # not a known name
+    ("faster-whisper", {"vad_filter": "true"}),              # a string is not a bool
+    ("faster-whisper", {"cpu_threads": True}),               # a bool is not a count
+    ("faster-whisper", {"batch_size": 0}),
+    ("faster-whisper", {"batch_size": 8, "condition_on_previous_text": True}),  # batched ignores it
+    ("mlx-whisper", {"compute_type": "int8"}),               # only faster-whisper takes options
+    ("whisper-cpp", {"vad_filter": True}),
+])
+def test_transcribe_audio_rejects_options_it_cannot_honour(monkeypatch, backend, options):
+    def never(*a, **k):
+        raise AssertionError("the backend must not run")
+    monkeypatch.setattr(transcribe, "_run_backend", never)
+    with pytest.raises(TypeError):
+        transcribe.transcribe_audio("x.mp3", backend, **options)
+
+
+def test_transcribe_audio_hands_valid_options_to_the_backend(monkeypatch):
+    got = {}
+
+    def backend(b, a, l, m=None, want_segments=False, options=None):
+        got["options"] = options
+        return "hello", 1.0, "en", None
+    monkeypatch.setattr(transcribe, "_run_backend", backend)
+    transcribe.transcribe_audio("x.mp3", "faster-whisper", compute_type="int8", batch_size=8)
+    assert got["options"] == {"compute_type": "int8", "batch_size": 8}

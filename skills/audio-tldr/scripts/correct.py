@@ -8,11 +8,14 @@ is then verified independently: every accepted span is checked against the
 original (in bounds, equal to `wrong`, no overlap) and the text is rebuilt
 from exactly the accepted records; any mismatch discards the whole copy. The original transcript is never written."""
 import argparse
+import contextlib
 import hashlib
 import importlib.util
 import json
 import os
 import re
+import signal
+import subprocess
 import sys
 import unicodedata
 from collections import Counter, namedtuple
@@ -390,26 +393,58 @@ def cmd_check(args):
     return 0
 
 
+def _tail(path):
+    """The check string for a reader of `path` (see digest.py --tail); None if unreadable."""
+    try:
+        return transcribe.tail_of(transcribe._read_text(Path(path)))
+    except (OSError, UnicodeDecodeError) as e:
+        print(f"warning: cannot read {path}: {e}", file=sys.stderr)
+        return None
+
+
+def _print_result(entry, out):
+    """apply/ollama output, plus the tail of the file the digest should read: the
+    corrected copy, or the original transcript when there is none."""
+    target = out.get("corrected_path") or transcribe.resolve_entry_file(entry, "transcript")
+    print(json.dumps({**out, "digest_tail": _tail(target) if target else None}, ensure_ascii=False))
+    return 0
+
+
+def _record_usage(entry, raw, phase):
+    """Best effort: the tokens are spent whatever happens next, and a bad usage
+    object must not make a finished step look failed."""
+    try:
+        try:
+            data = json.loads(raw)
+        except ValueError:  # \" is how PowerShell 5.1 needs it; 7.3+ keeps the backslashes
+            data = json.loads(raw.replace('\\"', '"'))
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+        transcribe.append_usage(entry, {**data, "phase": data.get("phase") or phase})
+    except (OSError, ValueError) as e:
+        print(f"warning: usage not recorded ({e})", file=sys.stderr)
+        return False
+    return True
+
+
 def cmd_apply(args):
     entry = Path(args.entry)
+    if args.usage is not None:
+        _record_usage(entry, args.usage, "correct")
     inputs = _inputs(entry, args.context)
     if inputs is None:
-        print(json.dumps({"corrected_path": None, "reason": "no_transcript"}))
-        return 0
+        return _print_result(entry, {"corrected_path": None, "reason": "no_transcript"})
     if _unsupported_language(entry):
-        print(json.dumps({"corrected_path": None, "reason": "unsupported_language"}))
-        return 0
+        return _print_result(entry, {"corrected_path": None, "reason": "unsupported_language"})
     text, glossary, context, key = inputs
     try:
         raw = sys.stdin.read() if args.edits == "-" else transcribe._read_text(Path(args.edits))
     except (OSError, UnicodeDecodeError):
-        print(json.dumps({"corrected_path": None, "reason": "edits_unreadable"}))
-        return 0
+        return _print_result(entry, {"corrected_path": None, "reason": "edits_unreadable"})
     try:
         edits = parse_edits(raw)
     except EditsError:
-        print(json.dumps({"corrected_path": None, "reason": "no_edit_list"}))
-        return 0
+        return _print_result(entry, {"corrected_path": None, "reason": "no_edit_list"})
     return _apply_and_store(entry, text, key, edits, args.model)
 
 
@@ -428,8 +463,7 @@ def _apply_and_store(entry, text, key, edits, model, extra=None):
     if isinstance(ekey, dict) and isinstance(ekey.get("correction_version"), int) \
             and ekey["correction_version"] > CORRECTION_VERSION:
         hit = _existing(entry, "corrected")
-        print(json.dumps({"corrected_path": str(hit) if hit else None, "reason": "newer_version_kept"}))
-        return 0
+        return _print_result(entry, {"corrected_path": str(hit) if hit else None, "reason": "newer_version_kept"})
     res = apply_edits(text, edits)
     unavailable = sorted({_checker_script(r) for r in res.rejected if r.get("reason") == "checker_unavailable"})
     shown = [{"wrong": a["wrong"], "right": a["right"], "count": a["count"]}
@@ -447,12 +481,11 @@ def _apply_and_store(entry, text, key, edits, model, extra=None):
               "accepted": res.accepted, "rejected": res.rejected, **(extra or {})}
     transcribe._atomic_write_text(transcribe.derived_file(entry, "corrections"),
                                   json.dumps(record, ensure_ascii=False, indent=1))
-    print(json.dumps({"corrected_path": str(out_path),
-                      "accepted": len(res.accepted), "rejected": len(res.rejected), "shown": shown,
-                      "corrections_path": str(transcribe.derived_file(entry, "corrections")),
-                      **({"unavailable": unavailable} if unavailable else {}), **(extra or {})},
-                     ensure_ascii=False))
-    return 0
+    return _print_result(entry, {
+        "corrected_path": str(out_path),
+        "accepted": len(res.accepted), "rejected": len(res.rejected), "shown": shown,
+        "corrections_path": str(transcribe.derived_file(entry, "corrections")),
+        **({"unavailable": unavailable} if unavailable else {}), **(extra or {})})
 
 
 def _package_versions():
@@ -593,17 +626,14 @@ def cmd_ollama(args):
     entry = Path(args.entry)
     inputs = _inputs(entry, args.context)
     if inputs is None:
-        print(json.dumps({"corrected_path": None, "reason": "no_transcript"}))
-        return 0
+        return _print_result(entry, {"corrected_path": None, "reason": "no_transcript"})
     if _unsupported_language(entry):
-        print(json.dumps({"corrected_path": None, "reason": "unsupported_language"}))
-        return 0
+        return _print_result(entry, {"corrected_path": None, "reason": "unsupported_language"})
     text, glossary, context, key = inputs
     hit = load_corrected(entry, key, text)
     if hit:
-        print(json.dumps({"corrected_path": str(hit), "accepted": None, "rejected": None,
-                          "shown": [], "cached": True}))
-        return 0
+        return _print_result(entry, {"corrected_path": str(hit), "accepted": None, "rejected": None,
+                                     "shown": [], "cached": True})
     instructions = PROMPT_PATH.read_text(encoding="utf-8")
     reference = digest.build_reference(context, glossary)
     host = digest.resolve_ollama_host(args.ollama_host)
@@ -632,8 +662,7 @@ def cmd_ollama(args):
         transcribe.append_usage(entry, {"phase": "correct", "path": "ollama", "model": args.model,
                                         "provider": "ollama", **usage})
     if parts and unparsed == len(parts):
-        print(json.dumps({"corrected_path": None, "reason": "no_edit_list"}))
-        return 0
+        return _print_result(entry, {"corrected_path": None, "reason": "no_edit_list"})
     extra = {"chunks_unparsed": unparsed, "chunks": len(parts)} if unparsed else None
     return _apply_and_store(entry, text, key, merged, f"ollama:{args.model}", extra)
 
@@ -648,6 +677,86 @@ def cmd_usage(args):
         return 2
     transcribe.append_usage(Path(args.entry), data)
     return 0
+
+
+def _child(script, args):
+    """Run a sibling script and return (exit code, stdout). A process of its own, never
+    a call to its main(): both scripts may switch interpreter by replacing the process
+    (transcribe._reexec_into), which would end `prepare` halfway with exit 0. stderr is
+    inherited so progress lines show up as they are printed."""
+    r = subprocess.run([sys.executable, str(_HERE / script), *args], stdout=subprocess.PIPE)
+    return r.returncode, r.stdout.decode("utf-8", errors="replace")
+
+
+def _json_object(text):
+    """The result line a script prints last (a backend may print noise of its own first)."""
+    try:
+        data = json.loads(text.strip().rpartition("\n")[2])
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _entry_reference(context_path):
+    """Path of a freshly written name-spelling reference, or None when there is nothing to
+    say. Always rebuilt: the one in the entry may come from older source details."""
+    context = digest.load_context(context_path) if context_path else None
+    reference = digest.build_reference(context, digest.load_glossary())
+    if not reference:
+        return None
+    try:
+        return str(digest.write_reference_file(reference, context_path))
+    except OSError:  # write_reference_file has already warned about each folder
+        return None
+
+
+def cmd_prepare(args):
+    """Everything before the first model call: transcribe (or hit the cache), check for
+    a correction, and hand over the reference and the tail the digest needs."""
+    argv = [f"--{f}={getattr(args, f)}" for f in ("language", "model", "format") if getattr(args, f) is not None]
+    argv += [f"--{f.replace('_', '-')}" for f in ("force", "keep_audio") if getattr(args, f)]
+    argv += ["--", args.source]
+    # A tool timeout sends SIGTERM to this process only; leaving through an exception
+    # makes subprocess.run kill the child, so no transcription goes on unseen.
+    previous = signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    try:
+        code, stdout = _child("transcribe.py", argv)
+        if code != 0:
+            return code
+        out = _json_object(stdout)
+        if out is None or not out.get("transcript_path"):
+            print("transcribe.py returned no usable result", file=sys.stderr)
+            return 2
+        entry, context = Path(out["transcript_path"]).parent, out.get("context_path")
+        code, stdout = _child("correct.py", ["check", str(entry), *(["--context", context] if context else [])])
+        correction = _json_object(stdout) if code == 0 else None
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+    if correction is None or "status" not in correction:
+        correction = {"status": "skip", "reason": "check_failed"}
+    pending = correction["status"] == "pending"
+    print(json.dumps({
+        **out, "entry_dir": str(entry), "correction": correction,
+        "reference_path": correction.get("reference_path") if pending else _entry_reference(context),
+        "digest_tail": None if pending else _tail(correction.get("corrected_path") or out["transcript_path"]),
+    }, ensure_ascii=False))
+    return 0
+
+
+def cmd_finish(args):
+    """Everything after the digest is saved. The two parts do not depend on each other."""
+    recorded = acknowledged = None
+    if args.usage is not None:
+        recorded = _record_usage(Path(args.entry), args.usage, "digest")
+    if args.ack_retention_notice:
+        with contextlib.redirect_stdout(sys.stderr):
+            try:
+                acknowledged = transcribe.cmd_ack_retention_notice() == 0
+            except OSError as e:
+                print(f"cannot write the config: {e}", file=sys.stderr)
+                acknowledged = False
+    print(json.dumps({"usage_recorded": recorded, "retention_acknowledged": acknowledged}))
+    return 2 if acknowledged is False else 0
 
 
 # --- CLI ---  (later tasks insert new functions ABOVE this line)
@@ -697,8 +806,11 @@ def _find_checker_python(raw_argv):
 
 
 def _entry(raw_argv):
-    _honor_explicit_python(raw_argv)
-    _find_checker_python(raw_argv)
+    # prepare/finish check no sounds themselves, and prepare's children pick their own
+    # interpreter: switching here would set the loop guard they inherit and stop them.
+    if raw_argv[:1] not in (["prepare"], ["finish"]):
+        _honor_explicit_python(raw_argv)
+        _find_checker_python(raw_argv)
     return main(raw_argv)
 
 
@@ -713,6 +825,7 @@ def main(argv=None):
     a.add_argument("--edits", required=True)
     a.add_argument("--model", required=True)
     a.add_argument("--context")
+    a.add_argument("--usage", metavar="JSON", help="also record what the correction used (see `usage`)")
     s = sub.add_parser("subtitle")
     s.add_argument("entry")
     s.add_argument("--format", choices=["srt", "vtt"], required=True)
@@ -725,9 +838,20 @@ def main(argv=None):
     u = sub.add_parser("usage")
     u.add_argument("entry")
     u.add_argument("--json", required=True)
+    p = sub.add_parser("prepare", help="transcribe, check, reference and tail in one call")
+    p.add_argument("source")
+    p.add_argument("--language")
+    p.add_argument("--model")
+    p.add_argument("--format", choices=["txt", "srt", "vtt"])
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--keep-audio", action="store_true")
+    f = sub.add_parser("finish", help="record usage and acknowledge the retention notice")
+    f.add_argument("entry")
+    f.add_argument("--usage", metavar="JSON")
+    f.add_argument("--ack-retention-notice", action="store_true")
     args = ap.parse_args(argv)
-    return {"check": cmd_check, "apply": cmd_apply, "subtitle": cmd_subtitle, "ollama": cmd_ollama,
-            "usage": cmd_usage}[args.cmd](args)
+    return {"prepare": cmd_prepare, "check": cmd_check, "apply": cmd_apply, "finish": cmd_finish,
+            "subtitle": cmd_subtitle, "ollama": cmd_ollama, "usage": cmd_usage}[args.cmd](args)
 
 
 if __name__ == "__main__":
