@@ -646,7 +646,7 @@ ALL_KNOWN_TOOLS = BASE_DISALLOWED + ["WebSearch", "WebFetch", "Read", "Grep", "G
                                      "TodoWrite"]
 CLAUDE_SETTINGS = '{"enabledPlugins":{"explanatory-output-style@claude-plugins-official":false}}'
 EMPTY_MCP = '{"mcpServers":{}}'
-CODEX_MODEL = "gpt-5.6-terra"
+CODEX_MODEL = "gpt-6.1-terra"
 CODEX_DISABLED_FEATURES = ("shell_tool", "apps", "hooks", "multi_agent", "browser_use",
                            "computer_use", "image_generation", "code_mode_host")
 CODEX_STRIPPED_ENV = ("OPENAI_API_KEY", "OPENAI_BASE_URL", "OPENAI_ORG_ID",

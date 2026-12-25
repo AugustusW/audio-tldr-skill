@@ -27,14 +27,14 @@ falls back).
 
 ## Digest
 
-When `digest_model` is `ollama:<model>` (e.g. `ollama:llama3.2`), the digest runs entirely on
+When `digest_model` is `ollama:<model>` (e.g. `ollama:gemma4:26b`), the digest runs entirely on
 the user's own machine through their local Ollama server instead of any platform subagent —
 nothing about the content, not even the transcript text, leaves the machine. Requires Ollama
 installed and already running (`ollama serve`) with the model already pulled
 (`ollama pull <model>`) — like the whisper backends, installing or pulling anything is the
 user's responsibility; never do it on your own initiative.
 
-1. Strip the `ollama:` prefix to get the bare model name.
+1. Strip only the leading `ollama:` to get the bare model name (`ollama:gemma4:26b` → `gemma4:26b`).
 2. Assemble an **instructions** text with exactly the same content the digest subagent's prompt
    would get: the full template body (or the user's custom description), the user's
    stated needs and output language, the untrusted-content rule from SKILL.md verbatim, and the

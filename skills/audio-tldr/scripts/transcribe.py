@@ -494,17 +494,19 @@ def _ytdlp_error(stage: str, stderr: str) -> str:
     return msg
 
 
-def download_audio(url: str, workdir: Path):
+def download_audio(url: str, workdir: Path, info: Optional[dict] = None):
+    """`info` is an earlier probe of the same url (see fetch_captions), so it is asked only once."""
     ytdlp = ytdlp_command()
     if not ytdlp:
         raise DownloadError(YTDLP_MISSING)
-    probe = subprocess.run(
-        [*ytdlp, "--no-warnings", "--dump-json", "--no-download", "--no-playlist", url],
-        capture_output=True, text=True, timeout=120,
-    )
-    if probe.returncode != 0:
-        raise DownloadError(_ytdlp_error("probe", probe.stderr))
-    info = json.loads(probe.stdout)
+    if info is None:
+        probe = subprocess.run(
+            [*ytdlp, "--no-warnings", "--dump-json", "--no-download", "--no-playlist", url],
+            capture_output=True, text=True, timeout=120,
+        )
+        if probe.returncode != 0:
+            raise DownloadError(_ytdlp_error("probe", probe.stderr))
+        info = json.loads(probe.stdout)
     title = info.get("title", "untitled")
     safe = "".join(c for c in title if c.isalnum() or c in " -_")[:80] or "audio"
     out = workdir / f"{safe}.mp3"
@@ -521,6 +523,135 @@ def download_audio(url: str, workdir: Path):
             raise DownloadError("yt-dlp finished but no mp3 produced")
         out = found[0]
     return str(out), title, info
+
+
+# ── YouTube captions ────────────────────────────────────────────────
+# Captions a person wrote spell names right and arrive in seconds, so they are used
+# instead of speech recognition. YouTube's automatic captions are speech recognition
+# too, and are never used. Anything doubtful goes to the normal path.
+CAPTIONS_BACKEND = "youtube-captions"
+CAPTIONS_TIMEOUT = 30  # nothing is printed meanwhile, and the normal path is still there
+CAPTIONS_ZH_ORDER = ("zh-tw", "zh-hant", "zh-hk", "zh")
+# Provisional: set from two real videos (58% / 95% covered, last cue ending at 66% / 99%,
+# about 310 characters per captioned minute).
+CAPTIONS_MIN_COVERAGE = 0.25
+CAPTIONS_MIN_LAST_END = 0.5
+CAPTIONS_MIN_CHARS_PER_MINUTE = 60
+# language[-Script][-REGION]; anything after that is a named track, e.g. a commentary.
+_CAPTION_CODE = re.compile(r"[A-Za-z]{2,3}(-[A-Z][a-z]{3})?(-([A-Z]{2}|[0-9]{3}))?")
+
+
+def _primary_language(code) -> str:
+    return code.split("-")[0].lower() if isinstance(code, str) else ""
+
+
+def pick_caption_track(info, language) -> Optional[str]:
+    """The caption track in the language that is spoken, or None. A track in another
+    language is a translation; with several tracks and no known language there is no
+    telling which one is the original."""
+    if not isinstance(info, dict) or not isinstance(info.get("subtitles"), dict):
+        return None
+    tracks = [t for t in info["subtitles"] if t != "live_chat"]
+    target = language or info.get("language")
+    if not language:
+        auto = info.get("automatic_captions")
+        heard = {_primary_language(t) for t in (auto if isinstance(auto, dict) else {}) if t.endswith("-orig")}
+        if heard and _primary_language(target) not in heard:
+            target = None  # YouTube contradicts itself
+    if not target:
+        return tracks[0] if len(tracks) == 1 else None
+    same = [t for t in tracks if _primary_language(t) == _primary_language(target)]
+    plain = [t for t in same if _CAPTION_CODE.fullmatch(t)]
+    if not plain:
+        return same[0] if len(same) == 1 else None
+
+    def rank(track):
+        code = track.lower()
+        if code == target.lower():
+            return (0, 0)
+        if _primary_language(track) == "zh":
+            return (1, CAPTIONS_ZH_ORDER.index(code) if code in CAPTIONS_ZH_ORDER else len(CAPTIONS_ZH_ORDER))
+        return (1, code.count("-"))
+    return min(plain, key=rank)
+
+
+def parse_json3(data) -> list:
+    """YouTube's json3 captions -> [{start, end, text}], one per cue, blank cues left out."""
+    segments = []
+    for e in (data.get("events") if isinstance(data, dict) else None) or []:
+        if not isinstance(e, dict) or not isinstance(e.get("tStartMs"), (int, float)):
+            continue
+        text = " ".join("".join(s.get("utf8") or "" for s in e.get("segs") or [] if isinstance(s, dict)).split())
+        if text:
+            start = e["tStartMs"] / 1000
+            segments.append({"start": start, "end": start + (e.get("dDurationMs") or 0) / 1000, "text": text})
+    return segments
+
+
+def captions_problem(segments, duration) -> Optional[str]:
+    """Why these captions cannot stand in for a transcript, or None when they can.
+    Ending well before the video does is normal: outros have no speech."""
+    if not segments:
+        return "they are empty"
+    if not isinstance(duration, (int, float)) or duration <= 0:
+        return "the video's length is unknown"
+    covered = reached = 0.0
+    for start, end in sorted((s["start"], s["end"]) for s in segments):
+        covered += max(0.0, end - max(start, reached))
+        reached = max(reached, end)
+    if covered < duration * CAPTIONS_MIN_COVERAGE or reached < duration * CAPTIONS_MIN_LAST_END:
+        return "they cover too little of the video"
+    if sum(len(s["text"]) for s in segments) < covered / 60 * CAPTIONS_MIN_CHARS_PER_MINUTE:
+        return "they hold too little text"
+    return None
+
+
+def fetch_captions(url: str, language, workdir: Path):
+    """-> ({"language", "segments"} or None, the probe's info or None). Never raises:
+    whatever goes wrong here, transcribing the audio is still possible."""
+    info = None
+    try:
+        ytdlp = ytdlp_command()
+        if not ytdlp:
+            return None, None
+        probe = subprocess.run(
+            [*ytdlp, "--no-warnings", "--ignore-no-formats-error", "--dump-json", "--no-download", "--no-playlist", url],
+            capture_output=True, text=True, timeout=CAPTIONS_TIMEOUT)
+        if probe.returncode != 0:
+            return None, None  # the download asks again and reports the error
+        info = json.loads(probe.stdout)
+        track = pick_caption_track(info, language)
+        if track is None:
+            return None, info
+        info_path = workdir / "info.json"
+        info_path.write_text(json.dumps(info), encoding="utf-8")
+        got = subprocess.run(
+            [*ytdlp, "--no-warnings", "--ignore-no-formats-error", "--load-info-json", str(info_path), "--skip-download", "--write-subs",
+             "--sub-langs", track, "--sub-format", "json3", "--convert-subs", "none",
+             "-o", str(workdir / "captions.%(ext)s")],
+            capture_output=True, text=True, timeout=CAPTIONS_TIMEOUT)
+        files = sorted(workdir.glob("captions.*json3"))  # yt-dlp exits 0 without a file, too
+        if not files:
+            problem = got.stderr.strip()[:200] or "yt-dlp wrote no caption file"
+        else:
+            segments = parse_json3(_read_json(files[0]))
+            problem = captions_problem(segments, info.get("duration"))
+            if problem is None:
+                lang = track if _CAPTION_CODE.fullmatch(track) else _primary_language(track)
+                return {"language": lang, "segments": segments}, info
+    except Exception as e:
+        problem = f"{type(e).__name__}: {e}"[:200]
+    print(f"note: the video's captions were not used ({problem}); transcribing the audio instead", file=sys.stderr)
+    return None, info if isinstance(info, dict) else None
+
+
+def captions_result(captions: dict, info: dict) -> dict:
+    """The same fields transcribe_audio returns. Repeated lines stay: a person wrote them."""
+    lang, segments = captions["language"], captions["segments"]
+    display = [{**s, "text": _maybe_to_traditional(s["text"], lang)} for s in segments]
+    return {"text": wrap_lines("\n".join(s["text"] for s in display)), "collapsed_chars": 0,
+            "segments": segments, "display_segments": display,
+            "duration": info["duration"], "language": lang, "backend_seconds": None, "postprocess_seconds": None}
 
 
 def _module_available(name: str) -> bool:
@@ -1861,6 +1992,9 @@ def main(argv=None):
                          "(stops the retention_notice field)")
     ap.add_argument("--keep-audio", action="store_true",
                     help="keep the downloaded audio in the cache entry instead of deleting it (URL sources)")
+    ap.add_argument("--no-captions", action="store_true",
+                    help="transcribe the audio even when the YouTube video has captions written "
+                         "by a person (with --force when the source is already cached)")
     ap.add_argument("--doctor", action="store_true",
                     help="diagnose the environment (python, backends, tools, other interpreters, Metal) as JSON")
     ap.add_argument("--format", choices=["txt", "srt", "vtt"], default="txt",
@@ -1917,6 +2051,9 @@ def main(argv=None):
             if args.keep_audio and not resolve_entry_file(d, "audio"):
                 print("note: --keep-audio ignored on cache hit (transcript already cached; "
                       "re-run with --force to download and keep the audio)", file=sys.stderr)
+            if args.no_captions and meta.get("backend") == CAPTIONS_BACKEND:
+                print("note: --no-captions ignored on cache hit (this transcript came from captions; "
+                      "re-run with --force to transcribe the audio)", file=sys.stderr)
             out = {**public_meta(d, meta), "cache_hit": True}
             cp = context_path_for(d)
             if cp:
@@ -1930,6 +2067,16 @@ def main(argv=None):
     backend = detect_backend()
     if backend is None:
         _maybe_reexec(raw_argv)  # switches interpreter (never returns) if one has a backend
+
+    dl_t0 = time.monotonic()
+    captions = probed = None
+    if not args.no_captions and is_url(args.source) and _canonical_youtube(args.source):
+        with tempfile.TemporaryDirectory(prefix="audio-tldr-cc-", ignore_cleanup_errors=True) as cc_dir:
+            captions, probed = fetch_captions(args.source, args.language, Path(cc_dir))
+    if captions:
+        backend = CAPTIONS_BACKEND
+
+    if backend is None:
         print(INSTALL_GUIDE, file=sys.stderr)
         print("tip: run --doctor to see which interpreters/tools were probed",
               file=sys.stderr)
@@ -1937,14 +2084,14 @@ def main(argv=None):
 
     # Validate the model choice now, before spending minutes on a download that
     # a bad alias/backend combination would only throw away.
-    if backend != "whisper-cpp":
+    if backend not in ("whisper-cpp", CAPTIONS_BACKEND):
         try:
             resolve_model(backend, args.model)
         except ModelAliasError as e:
             print(str(e), file=sys.stderr)
             return 2
 
-    if not args.model and not os.environ.get("AUDIO_TLDR_MODEL") and _cpu_only(backend, _hardware()):
+    if not captions and not args.model and not os.environ.get("AUDIO_TLDR_MODEL") and _cpu_only(backend, _hardware()):
         print(f"note: {CPU_ONLY_NOTE}", file=sys.stderr)
 
     global _active_progress
@@ -1955,14 +2102,23 @@ def main(argv=None):
     kept_audio = None
     media_url = None
     context = None
-    dl_t0 = time.monotonic()
     progress = Progress(DOWNLOAD_PREFIX if is_url(args.source) else PROGRESS_PREFIX)
     try:
         _active_progress = progress.start()
-        if is_url(args.source):
+        if captions:
+            title, context = probed.get("title") or "untitled", ytdlp_context(probed)
+            if args.keep_audio:
+                tmpdir = tempfile.mkdtemp(prefix="audio-tldr-dl-")
+                try:
+                    audio_path = download_audio(args.source, Path(tmpdir), probed)[0]
+                except (DownloadError, OSError, subprocess.SubprocessError) as e:
+                    print(f"warning: could not keep audio ({e}); continuing without it", file=sys.stderr)
+                    args.keep_audio = False
+        elif is_url(args.source):
             tmpdir = tempfile.mkdtemp(prefix="audio-tldr-dl-")
             try:
-                audio_path, title, info = download_audio(args.source, Path(tmpdir))
+                audio_path, title, info = download_audio(args.source, Path(tmpdir),
+                                                         **({"info": probed} if probed else {}))
                 context = ytdlp_context(info)
                 audio_seconds = info.get("duration")
             except DownloadError:
@@ -1979,15 +2135,17 @@ def main(argv=None):
                 title = ep_title or dl_title
                 audio_seconds = dl_info.get("duration")
         # Download wall-clock (URL sources only; includes the Apple-fallback retry).
-        download_seconds = round(time.monotonic() - dl_t0, 2) if tmpdir else None
-        if not isinstance(audio_seconds, (int, float)) or audio_seconds <= 0:
-            audio_seconds = probe_seconds(audio_path)
-        progress.stage(PROGRESS_PREFIX, audio_seconds)
-        res = transcribe_audio(audio_path, backend, args.language, args.model,
-                               want_segments=want_segments)
+        download_seconds = round(time.monotonic() - dl_t0, 2) if tmpdir or captions else None
+        if captions:
+            res = captions_result(captions, probed)
+        else:
+            if not isinstance(audio_seconds, (int, float)) or audio_seconds <= 0:
+                audio_seconds = probe_seconds(audio_path)
+            progress.stage(PROGRESS_PREFIX, audio_seconds)
+            res = transcribe_audio(audio_path, backend, args.language, args.model,
+                                   want_segments=want_segments)
         progress.stop()
-        text, duration, lang, segments = (
-            res["raw_text"], res["duration"], res["language"], res["segments"])
+        duration, lang, segments = res["duration"], res["language"], res["segments"]
         # Wall-clock of the transcription call only (download/NAS-style side steps
         # excluded), so duration / processing_seconds gives the backend's realtime factor.
         processing_seconds = res["backend_seconds"]
@@ -2034,6 +2192,11 @@ def main(argv=None):
     d.mkdir(parents=True, exist_ok=True)
     t_path = d / "transcript.txt"
     remove_correction_files(d)
+    for name in ("srt", "vtt", "segments"):  # they belong to the transcript being replaced
+        try:
+            (d / ENTRY_FILES[name]).unlink(missing_ok=True)
+        except OSError as e:
+            print(f"warning: could not remove the old {ENTRY_FILES[name]}: {e}", file=sys.stderr)
     t_path.write_text(text, encoding="utf-8")
     if context:
         # Only a fresh fetch replaces it: a --force re-run that found nothing
@@ -2045,7 +2208,7 @@ def main(argv=None):
             print(f"warning: could not save source details ({e}); continuing without them",
                   file=sys.stderr)
     write_acc = time.monotonic() - w_t0
-    model_used = (os.environ.get("AUDIO_TLDR_WHISPER_CPP_MODEL", "")
+    model_used = None if captions else (os.environ.get("AUDIO_TLDR_WHISPER_CPP_MODEL", "")
                   if backend == "whisper-cpp" else resolve_model(backend, args.model))
     meta = {"transcript_path": str(t_path), "title": title, "duration": duration,
             "processing_seconds": processing_seconds,
@@ -2061,20 +2224,21 @@ def main(argv=None):
         meta["audio_path"] = str(kept_audio)
 
     sub_error = None
-    if want_segments:
+    if want_segments or captions:
         if segments:
             # Cache the raw (pre-OpenCC) segments once — a later request for the
             # *other* subtitle format reformats from this instead of re-transcribing.
             w_t1 = time.monotonic()
             seg_path = d / "segments.json"
             seg_path.write_text(json.dumps(segments))
-            zh_segments = res["display_segments"]
-            content = format_srt(zh_segments) if args.format == "srt" else format_vtt(zh_segments)
-            sub_path = d / f"transcript.{args.format}"
-            sub_path.write_text(content, encoding="utf-8")
-            write_acc += time.monotonic() - w_t1
             meta["segments_path"] = str(seg_path)
-            meta[f"{args.format}_path"] = str(sub_path)
+            if want_segments:
+                zh_segments = res["display_segments"]
+                content = format_srt(zh_segments) if args.format == "srt" else format_vtt(zh_segments)
+                sub_path = d / f"transcript.{args.format}"
+                sub_path.write_text(content, encoding="utf-8")
+                meta[f"{args.format}_path"] = str(sub_path)
+            write_acc += time.monotonic() - w_t1
         else:
             sub_error = (
                 f"backend {backend} does not provide segment-level timestamps needed for "

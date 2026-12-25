@@ -1,6 +1,7 @@
 # Frames: screenshots, slides, timeline stills
 
-Read this when the user asks for screenshots / slides / frames (截圖 / 投影片 / 畫面). It needs a
+Read this when the user asks for screenshots / slides / frames (截圖 / 投影片 / 畫面), or the chosen
+template has `frames: on` (see "Templates that ask for frames"). It needs a
 *video* source (URL or local video file); pure-audio sources (podcasts, mp3) have no frames: say so
 instead of running it.
 
@@ -31,6 +32,23 @@ are instant; `--force` re-extracts. Output: one JSON line
 `{frames_dir, frame_count, mode, frames:[{i, ts, file}], cache_hit, video_kept, duration}`.
 Exit `0` OK (frame_count can be 0 — stderr suggests lowering `--threshold`); exit `2`
 download/ffmpeg error — show the stderr message to the user.
+
+## Templates that ask for frames
+
+A template whose frontmatter has `frames: on` wants stills in every digest made with it. No such
+line, or `frames: off`, means none. What the user says for this request always wins, either way.
+
+- Audio-only source: digest without frames; nothing needs saying.
+- Template known before `prepare`: pass `--format srt` and follow "A timeline with real times" in
+  `subtitles.md`, then give the digest's `[MM:SS]` times to `--at` and put each still in its section.
+- `prepare --format srt` exits `2` because the cached transcript has no timestamps: run `prepare`
+  again without `--format` and use slide extraction. Do **not** add `--force`: that would
+  transcribe everything again just for the pictures.
+- Template chosen after `prepare`: try `prepare --format srt` once (instant when timestamps are
+  cached, as they always are with captions), else the same fallback.
+- Extraction fails: deliver the digest without frames and say so in one sentence.
+- You cannot run commands, or the program that called you adds the stills itself: skip this, and
+  do not mention it in the digest.
 
 **Embedding frames in a digest:**
 - `md` output: copy the wanted frames into `<output_dir>/<title-slug>-<YYYYMMDD>-frames/`

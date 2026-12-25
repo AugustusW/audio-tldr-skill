@@ -16,7 +16,7 @@
 一個 agent skill——採開放 [SKILL.md 標準](https://developers.openai.com/codex/skills)，
 [Claude Code](https://claude.com/claude-code) 與 [Codex](https://developers.openai.com/codex/skills) **皆可用**——
 把長影音內容濃縮成 **3–7 條重點 + 一段摘要**。
-轉錄用 whisper 在本機執行，以內容 hash 快取——快取存在期間，同一來源**預設不會重新轉錄**
+轉錄用 whisper 在本機執行（YouTube 影片有人工字幕時直接用字幕），以內容 hash 快取——快取存在期間，同一來源**預設不會重新轉錄**
 （除非 `--force`）；之後要求換角度重新摘要，直接吃快取、幾秒完成。
 
 > 首次轉錄時間視硬體、模型與後端而定——之後交給快取回答。
@@ -39,6 +39,7 @@
 
 - ✓ YouTube、podcast、任何 yt-dlp 支援的網址——或本機影音檔
 - ✓ 媒體管線全本機：下載、轉錄、快取都在你的電腦上跑——音訊永不上傳（見[隱私](#隱私)）
+- ✓ YouTube 人工字幕：影片有人工製作的字幕時，幾秒內直接當逐字稿，不下載音訊、不跑 whisper；自動字幕一律不用
 - ✓ 內容 hash 快取：快取存在期間，重新摘要（任何角度）直接重用逐字稿
 - ✓ whisper 後端自動偵測：mlx-whisper / faster-whisper / whisper.cpp / openai-whisper
 - ✓ 語言自動偵測；中文可選配簡轉繁（OpenCC）
@@ -260,10 +261,29 @@ Copy-Item -Recurse -Force "audio-tldr-skill\skills\audio-tldr" $skillsDir
 
 請求提到截圖／投影片時會跑 `scripts/frames.py`：ffmpeg scene detection 抓畫面明顯變化
 的幀（`--threshold`、`--min-gap`、`--max-frames`，JPEG 品質用 `--quality`），或用 `--at 90,12:05` 指定時間戳抽幀
-（例如幫摘要的時間軸配圖）。預設不啟用——單純摘要請求永遠不會下載影片。網址來源以
+（例如幫摘要的時間軸配圖）。預設不啟用——只有你或樣板要求附圖時才會下載影片。網址來源以
 ≤720p 抓影片、抽完幀立即刪除（`--keep-video` 保留）；本機檔案原地使用、永不修改。幀圖
 與 `manifest.json` 跟逐字稿共用同一快取 entry，重複請求秒回。純邏輯有自動化測試；真實
 影片抽幀每版人工驗證。
+
+樣板也可以自己要求附圖：在 front matter 寫 `frames: on`，用它做的摘要在來源有畫面時就會附截圖。
+內建樣板都沒有開。
+
+### YouTube 人工字幕
+
+YouTube 影片有人工製作、且與影片語言相同的字幕時，直接當逐字稿，不轉錄。以下情況照舊轉錄音訊：
+
+- 只有自動字幕（那也是語音辨識），或字幕語言與 YouTube 標示的影片語言不同
+- 有多種語言的字幕，而 YouTube 沒標明影片語言
+- 字幕蓋不到片長四分之一、在影片一半之前就結束，或幾乎沒有文字
+- 抓取失敗
+
+YouTube 沒標明影片語言、又只有一種字幕時，會當成原文使用，所以有可能是翻譯字幕。回覆會說明用了字幕；
+字幕比影片早很多結束時，也會寫出停在哪裡。
+
+字幕稿不跑逐字稿校正，因為那一步找的是聽錯的字。想改用語音辨識，直接說，或執行
+`scripts/transcribe.py --no-captions "<網址>"`（影片已在快取時加 `--force`）。這項功能推出前就快取的影片，
+維持原本的逐字稿。
 
 ### 字幕（SRT/VTT）
 
@@ -309,7 +329,7 @@ python3 scripts/transcribe.py --format vtt "<來源>"   # transcript.vtt，標�
 
 精確說清楚什麼留在本機、什麼不是：
 
-- **音訊/影片永遠不離開你的電腦。** 不使用第三方語音轉錄服務，本 repo 的腳本也無遙測。網路連線只發生在
+- **音訊/影片永遠不離開你的電腦。** 不使用第三方語音轉錄服務（採用 YouTube 影片本身的字幕時，字幕從 YouTube 下載），本 repo 的腳本也無遙測。網路連線只發生在
   合理位置：yt-dlp 會連來源網站下載 URL 內容、whisper 後端初次使用可能自模型庫下載模型（依賴套件的
   行為由各該專案自理）。
 - **Digest 階段會把逐字稿文字（絕不是音訊）送進模型**——在你自己的 Claude session 內，跟請 Claude
@@ -355,7 +375,7 @@ model: large-v3
 | `auto_delete_audio` | `on` | 轉錄完刪除下載音檔；`off` 則 mp3 留在快取資料夾 |
 | `output_format` | `md` | 摘要檔格式 `md` 或 `html`；當次對話指定優先於此欄 |
 | `model` | `large-v3-turbo` | 轉錄用的 whisper 模型（以 `--model` 傳入）；當次對話指定優先於此欄 |
-| `digest_model` | （平台預設） | 摘要用的模型——未設＝平台預設 subagent（Claude Code：`sonnet`；Codex：`GPT-5.6 Terra`）；填模型名＝指定 subagent 模型；`ollama:<model>`（例：`ollama:llama3.2`）＝改走你自己的本機 Ollama server，見下方；`off`＝不派 subagent、當前 agent 直接摘要（通常較耗額度） |
+| `digest_model` | （平台預設） | 摘要用的模型——未設＝平台預設 subagent（Claude Code：`sonnet`；Codex：`GPT-6.1 Terra`）；填模型名＝指定 subagent 模型；`ollama:<model>`（例：`ollama:gemma4:26b`）＝改走你自己的本機 Ollama server，見下方；`off`＝不派 subagent、當前 agent 直接摘要（通常較耗額度） |
 
 此檔由 agent 讀取（Claude Code 與 Codex 共用）——安裝時不會要求設定，檔案不存在時一律走預設。
 
@@ -379,9 +399,9 @@ model: large-v3
 外面，更新 skill 不會動到它們。
 
 **省額度摘要：**支援 subagent 的平台上，摘要預設交給較便宜的模型（Claude Code：`sonnet`；
-Codex：`GPT-5.6 Terra`）——用 `digest_model` 偏好指定模型或關閉（`off`＝當前 agent 直接摘要）。
+Codex：`GPT-6.1 Terra`）——用 `digest_model` 偏好指定模型或關閉（`off`＝當前 agent 直接摘要）。
 
-**全本機摘要（Ollama）：**設定 `digest_model: ollama:<model>`（例：`ollama:llama3.2`）後，
+**全本機摘要（Ollama）：**設定 `digest_model: ollama:<model>`（例：`ollama:gemma4:26b`）後，
 第二階段改由 `scripts/digest.py` 呼叫你自己的本機 [Ollama](https://ollama.com) server，
 不再派任何 agent subagent——逐字稿文字也不離開電腦，在原本就本機化的轉錄管線之上再進一步。
 需要先裝好 Ollama、`ollama serve` 已啟動、模型已 pull（`ollama pull <model>`）——跟 whisper
@@ -475,7 +495,7 @@ Codex：`GPT-5.6 Terra`）——用 `digest_model` 偏好指定模型或關閉�
 ```bash
 git clone https://github.com/AugustusW/audio-tldr-skill.git
 cd audio-tldr-skill
-python3 -m pytest tests/   # 807 個單元測試，不需網路或模型
+python3 -m pytest tests/   # 880 個單元測試，不需網路或模型
 ```
 
 轉錄品質用 `scripts/asr_eval.py` 量測（需要 `opencc`、`ffmpeg` 與一個 whisper backend；不屬於 skill 本身）：
@@ -516,7 +536,7 @@ marketplace 版號、CHANGELOG 最新一筆，只要有一項跟 `plugin.json` �
 
 ## 狀態
 
-v1.2.0（[CHANGELOG](./CHANGELOG.md)）——核心邏輯有 807 個離線單元測試（yt-dlp、whisper 後端、
+v1.2.0（[CHANGELOG](./CHANGELOG.md)）——核心邏輯有 880 個離線單元測試（yt-dlp、whisper 後端、
 快取、OpenCC、ffmpeg/ffprobe 影格擷取、Ollama HTTP 端點皆以 mock 模擬，不需網路或模型）。
 完整流程於 2026-07-19 人工驗證
 （真實 YouTube 下載、轉錄、快取重摘要、中文轉換、`--keep-audio`、output 資料夾 md/html 摘要、

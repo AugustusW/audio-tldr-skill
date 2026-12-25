@@ -1,12 +1,12 @@
 {
   "name": "audio-tldr-skill",
-  "description": "Marketplace for the audio-tldr plugin: summarize videos, audio, and podcasts with local cached transcription.",
+  "description": "Marketplace for the audio-tldr plugin: summarize videos, audio, and podcasts with local cached transcription (or a YouTube video's own human-written captions).",
   "owner": { "name": "AugustusW" },
   "plugins": [
     {
       "name": "audio-tldr",
       "source": "./",
-      "description": "Summarize videos, audio files, and podcasts into key takeaways with local, cached transcription.",
+      "description": "Summarize videos, audio files, and podcasts into key takeaways with local cached transcription (or a YouTube video's own human-written captions).",
       "version": "1.2.0"
     }
   ]

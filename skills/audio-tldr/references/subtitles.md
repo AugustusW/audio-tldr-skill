@@ -9,6 +9,9 @@ can act on (jump to a moment, or pull stills).
 
 Pass `--format srt` (or `vtt`) to `correct.py prepare`.
 
+When a YouTube video has captions written by a person, the transcript is made from them and their
+timestamps are always cached, so neither failure below applies to it.
+
 ## The file
 
 It additionally writes a subtitle file (`transcript.srt` /

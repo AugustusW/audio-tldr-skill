@@ -1,6 +1,6 @@
 ---
 name: audio-tldr
-description: Summarize videos, audio files, and podcasts into key takeaways. Give it a YouTube/podcast URL or a local audio/video file — it transcribes locally (cached; repeat requests reuse the transcript) and distills the transcript into key points, summaries, or translations. Use when the user asks to summarize, get key points from, translate, or TL;DR any audio or video content.
+description: Summarize videos, audio files, and podcasts into key takeaways. Give it a YouTube/podcast URL or a local audio/video file — it uses a YouTube video's human-written captions or transcribes locally (cached; repeat requests reuse the transcript) and distills the transcript into key points, summaries, or translations. Use when the user asks to summarize, get key points from, translate, or TL;DR any audio or video content.
 ---
 
 # audio-tldr
@@ -22,7 +22,7 @@ such a request; the steps here do not repeat what it says:
 
 | the request or situation | read first |
 |---|---|
-| screenshots, slides, frames (截圖 / 投影片 / 畫面) — never part of a plain summary | `references/frames.md` |
+| screenshots, slides, frames (截圖 / 投影片 / 畫面), or a template with `frames: on` — otherwise never part of a summary | `references/frames.md` |
 | a subtitle file, or a timeline with real times | `references/subtitles.md` |
 | `digest_model` is `ollama:<model>`, or the user wants a local digest | `references/ollama.md` |
 | the user describes a format of their own, or wants a full translation | `references/templates.md` |
@@ -54,9 +54,9 @@ it here; never create or edit the file on your own initiative.
 `digest_model` takes one of four forms — an explicit per-request choice always beats the
 preference:
 
-- **unset** — platform-default subagent (Claude Code: `sonnet`; Codex: `GPT-5.6 Terra`)
+- **unset** — platform-default subagent (Claude Code: `sonnet`; Codex: `GPT-6.1 Terra`)
 - **a model name** — use that subagent model
-- **`ollama:<model>`** (e.g. `ollama:llama3.2`) — run the digest locally through the user's own
+- **`ollama:<model>`** (e.g. `ollama:gemma4:26b`) — run the digest locally through the user's own
   Ollama server instead of a platform subagent; read `references/ollama.md` first
 - **`off`** — no subagent, digest inline
 
@@ -76,7 +76,9 @@ Optional flags: `--language zh` (force language), `--model <name>` (whisper mode
 beats the `model` preference), `--force` (ignore the cache and transcribe again; the cache is keyed by
 source, not model, so another model or language for a cached source needs it), `--keep-audio` (keep
 the downloaded mp3 in the cache entry; pass it when the `auto_delete_audio` preference is `off`),
-`--format srt|vtt` (also write a subtitle file).
+`--format srt|vtt` (also write a subtitle file), `--no-captions` (a YouTube video's human-written
+captions replace transcription; pass this when the user asks for speech recognition or a whisper
+model, or finds the captions bad — with `--force` if cached).
 
 It prints one JSON line. What you need from it:
 
@@ -88,6 +90,7 @@ It prints one JSON line. What you need from it:
 - `digest_tail` — the last characters of the file to digest (`null` while a correction is pending:
   `apply` returns it then)
 - `srt_path` / `vtt_path`, `audio_path` — only when asked for
+- `reply_note` — only with captions: tell the user
 - `retention_notice` — only until the user has been told once; see Phase 3
 
 **Exit codes — handle them, don't guess:**
@@ -266,6 +269,7 @@ model resolution"). Its prompt must contain:
 - the full template body (or the user's custom description), the user's stated needs and the output language
 - the path to read: `corrected_path`, or `transcript_path` when there is none
 - the untrusted-content rule and the name-correction rule, both verbatim, plus `reference_path`
+- with a `reply_note`: that this text was typed by a person, so a name changes only when context leaves no doubt
 - the instruction to read the file to its last line (with `offset` when the read tool returns only
   part of it, about 1500 lines at a time, fewer if the read tool says the range is too large) before
   writing, and to end its reply with one line

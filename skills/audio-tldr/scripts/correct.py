@@ -341,6 +341,28 @@ def _unsupported_language(entry):
     return isinstance(lang, str) and lang.strip() != "" and _language_code(lang) not in SUPPORTED_LANGUAGES
 
 
+CAPTIONS_NOTE = ("The transcript is the video's own captions, written by a person; no speech recognition was run. "
+                 "YouTube does not always say which language is spoken, so they can be a translation.")
+
+
+def _captions_note(entry, duration):
+    """Where the captions stop is said, too: usually an outro, but it can be missing speech."""
+    segments = transcribe._read_json(entry / "segments.json")
+    try:
+        end = max(s["end"] for s in segments)
+        if duration - end > max(60, duration * 0.1):
+            at, whole = (f"{int(t) // 60}:{int(t) % 60:02d}" for t in (end, duration))
+            return f"{CAPTIONS_NOTE} They end at {at} of {whole}."
+    except (TypeError, KeyError, ValueError):
+        pass
+    return CAPTIONS_NOTE
+
+
+def _from_captions(entry):
+    meta = transcribe._read_json(entry / "meta.json")
+    return isinstance(meta, dict) and meta.get("backend") == transcribe.CAPTIONS_BACKEND
+
+
 def _inputs(entry, context_arg):
     t = transcribe.resolve_entry_file(entry, "transcript")
     if t is None:
@@ -371,6 +393,9 @@ def cmd_check(args):
         return 0
     if _unsupported_language(entry):
         print(json.dumps({"status": "skip", "reason": "unsupported_language"}))
+        return 0
+    if _from_captions(entry):  # nothing was misheard: the edits this step looks for cannot exist
+        print(json.dumps({"status": "skip", "reason": "captions"}))
         return 0
     text, glossary, context, key = inputs
     hit = load_corrected(entry, key, text)
@@ -714,7 +739,7 @@ def cmd_prepare(args):
     """Everything before the first model call: transcribe (or hit the cache), check for
     a correction, and hand over the reference and the tail the digest needs."""
     argv = [f"--{f}={getattr(args, f)}" for f in ("language", "model", "format") if getattr(args, f) is not None]
-    argv += [f"--{f.replace('_', '-')}" for f in ("force", "keep_audio") if getattr(args, f)]
+    argv += [f"--{f.replace('_', '-')}" for f in ("force", "keep_audio", "no_captions") if getattr(args, f)]
     argv += ["--", args.source]
     # A tool timeout sends SIGTERM to this process only; leaving through an exception
     # makes subprocess.run kill the child, so no transcription goes on unseen.
@@ -739,6 +764,7 @@ def cmd_prepare(args):
         **out, "entry_dir": str(entry), "correction": correction,
         "reference_path": correction.get("reference_path") if pending else _entry_reference(context),
         "digest_tail": None if pending else _tail(correction.get("corrected_path") or out["transcript_path"]),
+        **({"reply_note": _captions_note(entry, out.get("duration"))} if out.get("backend") == transcribe.CAPTIONS_BACKEND else {}),
     }, ensure_ascii=False))
     return 0
 
@@ -845,6 +871,7 @@ def main(argv=None):
     p.add_argument("--format", choices=["txt", "srt", "vtt"])
     p.add_argument("--force", action="store_true")
     p.add_argument("--keep-audio", action="store_true")
+    p.add_argument("--no-captions", action="store_true")
     f = sub.add_parser("finish", help="record usage and acknowledge the retention notice")
     f.add_argument("entry")
     f.add_argument("--usage", metavar="JSON")

@@ -16,7 +16,8 @@ English | [繁體中文](./README.zh-TW.md)
 An agent skill — open [SKILL.md standard](https://developers.openai.com/codex/skills), works in
 [Claude Code](https://claude.com/claude-code) **and** [Codex](https://developers.openai.com/codex/skills) —
 that turns long-form media into **3–7 key
-takeaways + a summary**. Transcription runs locally with whisper and is cached by content hash —
+takeaways + a summary**. Transcription runs locally with whisper (a YouTube video's own
+human-written captions are used when it has them) and is cached by content hash —
 while a cache entry exists, the same source is **not transcribed again** (unless you `--force`).
 Ask for a different angle later and it re-digests from cache in seconds.
 
@@ -41,6 +42,7 @@ re-upload, re-transcribe, re-pay      transcribe once, reuse from cache
 
 - ✓ YouTube, podcasts, and any yt-dlp-supported URL — or local audio/video files
 - ✓ Local media pipeline: download, transcription, cache all run on your machine — audio is never uploaded (see [Privacy](#privacy))
+- ✓ YouTube captions: when a video has captions written by a person, they become the transcript in seconds — no audio download, no whisper. Automatic captions are never used
 - ✓ Content-hash cache: re-summarizing (any angle) reuses the transcript while the entry exists
 - ✓ Whisper backend auto-detection: mlx-whisper / faster-whisper / whisper.cpp / openai-whisper
 - ✓ Language auto-detection; optional Simplified→Traditional Chinese conversion (OpenCC)
@@ -311,11 +313,33 @@ Asking for screenshots / slides runs `scripts/frames.py`: ffmpeg scene detection
 frames where the picture visibly changes (`--threshold`, `--min-gap`, `--max-frames`,
 JPEG quality via `--quality`), or
 `--at 90,12:05` extracts stills at exact timestamps (e.g. to illustrate a digest timeline).
-Off by default — plain summarize requests never download video. For URLs the video is
+Off by default — a summary downloads video only when you or the template ask for frames. For URLs the video is
 fetched at ≤720p and deleted right after extraction (`--keep-video` keeps it); local files
 are used in place and never modified. Frames and their `manifest.json` live in the same
 cache entry as the transcript, so repeated requests are instant. Pure logic is covered by
 automated tests; real-video extraction is verified manually per release.
+
+A digest template can ask for frames itself: put `frames: on` in its frontmatter, and digests
+made with it include stills whenever the source has a picture. The built-in templates do not.
+
+### YouTube captions
+
+When a YouTube video has captions written by a person in the language that is spoken, they are
+used as the transcript and nothing is transcribed. The audio is transcribed as before when:
+
+- there are only automatic captions (they are speech recognition too), or only captions in another
+  language than the one YouTube says is spoken
+- there are several caption languages and YouTube does not say which one is spoken
+- the captions cover under a quarter of the video, stop before its middle, or hold hardly any text
+- fetching them fails
+
+When YouTube does not say which language is spoken and there is only one caption track, that track
+is assumed to be the original; it can turn out to be a translation. The reply says that captions
+were used, and where they end when that is well before the video does.
+
+Transcript correction is skipped for captions: it looks for misheard words. To transcribe anyway,
+ask for it, or run `scripts/transcribe.py --no-captions "<url>"` (add `--force` when the video is
+already cached). Videos cached before this feature keep their transcript.
 
 ### Subtitles (SRT/VTT)
 
@@ -371,7 +395,8 @@ troubleshooting) is in `references/` and is read when a request calls for it. **
 
 Be precise about what stays local and what doesn't:
 
-- **Your audio/video never leaves the machine.** No third-party transcription service is used,
+- **Your audio/video never leaves the machine.** No third-party transcription service is used
+  (a YouTube video's own captions, when used, are downloaded from YouTube),
   and the scripts in this repo contain no telemetry. Network access still happens where you'd
   expect: yt-dlp fetches URL sources from the source site, and whisper backends may download
   their model on first use (dependency behavior is governed by those projects).
@@ -425,7 +450,7 @@ model: large-v3
 | `auto_delete_audio` | `on` | delete downloaded audio after transcription; `off` keeps the mp3 in the cache entry |
 | `output_format` | `md` | digest file format, `md` or `html`; a per-request choice always wins |
 | `model` | `large-v3-turbo` | whisper model for transcription (passed as `--model`); a per-request choice always wins |
-| `digest_model` | (platform default) | model for the digest — unset = platform default subagent (Claude Code: `sonnet`; Codex: `GPT-5.6 Terra`); a model name pins the subagent model; `ollama:<model>` (e.g. `ollama:llama3.2`) runs the digest locally through your own Ollama server instead — see below; `off` = digest inline on the current agent (typically pricier) |
+| `digest_model` | (platform default) | model for the digest — unset = platform default subagent (Claude Code: `sonnet`; Codex: `GPT-6.1 Terra`); a model name pins the subagent model; `ollama:<model>` (e.g. `ollama:gemma4:26b`) runs the digest locally through your own Ollama server instead — see below; `off` = digest inline on the current agent (typically pricier) |
 
 The file is read by the agent (Claude Code and Codex share it) — the install never asks you to
 set it up, and defaults apply whenever it's absent.
@@ -452,11 +477,11 @@ also just describe a format in conversation — the skill offers to save it for 
 Your templates live outside the skill folder, so skill updates never touch them.
 
 **Cheaper digests:** on platforms with subagents the digest runs on a cheaper model
-by default (Claude Code: `sonnet`; Codex: `GPT-5.6 Terra`) — see the `digest_model`
+by default (Claude Code: `sonnet`; Codex: `GPT-6.1 Terra`) — see the `digest_model`
 preference to pin a model or turn this off (`off` = digest inline).
 
 **Fully-local digest (Ollama):** set `digest_model: ollama:<model>` (e.g.
-`ollama:llama3.2`) and Phase 2 runs through your own local
+`ollama:gemma4:26b`) and Phase 2 runs through your own local
 [Ollama](https://ollama.com) server via `scripts/digest.py` instead of any agent
 subagent — the transcript text never leaves the machine either, on top of the
 already-local transcription pipeline. Requires Ollama installed, `ollama serve`
@@ -627,7 +652,7 @@ Environment variables:
 ```bash
 git clone https://github.com/AugustusW/audio-tldr-skill.git
 cd audio-tldr-skill
-python3 -m pytest tests/   # 807 unit tests, no network or model needed
+python3 -m pytest tests/   # 880 unit tests, no network or model needed
 ```
 
 Transcription quality is measured with `scripts/asr_eval.py` (needs `opencc`, `ffmpeg`, and a
@@ -674,7 +699,7 @@ Not covered: the scripts' command-line flags and output fields, built-in templat
 
 ## Status
 
-v1.2.0 ([CHANGELOG](./CHANGELOG.md)) — core logic is covered by 807 offline unit tests (yt-dlp,
+v1.2.0 ([CHANGELOG](./CHANGELOG.md)) — core logic is covered by 880 offline unit tests (yt-dlp,
 whisper backends, cache, OpenCC, ffmpeg/ffprobe frame extraction, and the Ollama HTTP endpoint
 are mocked; no network or models needed). The full flow has been manually verified (2026-07-19:
 real YouTube download, transcription, cached re-digest, Chinese conversion, `--keep-audio`,
