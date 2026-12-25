@@ -271,3 +271,19 @@ def test_skill_md_says_how_to_run_a_long_transcription():
     assert f"every {mod.PROGRESS_INTERVAL} seconds" in t
     assert "`" + mod.progress_line(60, prefix=mod.DOWNLOAD_PREFIX) + "`" in t
     assert "their own terminal" in t and "not that it is getting" in t
+
+
+def test_docs_describe_captions_and_template_frames():
+    t = " ".join(release.read(SKILL_MD).split())
+    assert "`--no-captions`" in t and "`reply_note`" in t and "`frames: on`" in t
+    prompt = t[t.index("Its prompt must contain:"):t.index("The subagent returns digest text only")]
+    assert "`reply_note`" in prompt and "typed by a person" in prompt  # the digest writer has to know, too
+    frames = " ".join(release.read(REFERENCES / "frames.md").split())
+    assert "`frames: on`" in frames and "Do **not** add `--force`" in frames
+    for readme, _ in READMES:
+        assert "--no-captions" in release.read(readme) and "`frames: on`" in release.read(readme)
+
+
+def test_current_docs_do_not_suggest_retired_models():
+    for text in (skill_docs(), *(release.read(r) for r, _ in READMES)):
+        assert "GPT-5.6" not in text and "llama3.2" not in text

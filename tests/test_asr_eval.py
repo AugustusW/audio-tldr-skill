@@ -752,7 +752,7 @@ def test_correct_with_codex_mirrors_the_hardened_call(monkeypatch):
         assert flag in argv
     disabled = [argv[i + 1] for i, a in enumerate(argv) if a == "--disable"]
     assert disabled == list(ev.CODEX_DISABLED_FEATURES)
-    assert argv[argv.index("--model") + 1] == "gpt-5.6-terra"
+    assert argv[argv.index("--model") + 1] == "gpt-6.1-terra"
     cfg = [argv[i + 1] for i, a in enumerate(argv) if a == "-c"]
     assert cfg == ['approval_policy="never"', 'forced_login_method="chatgpt"',
                    "agents.enabled=false", 'web_search="disabled"']

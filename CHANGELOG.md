@@ -4,6 +4,32 @@ All notable changes to this project are documented here. **Every release bumps `
 `.claude-plugin/plugin.json` and `.claude-plugin/marketplace.json` (kept identical) and adds an
 entry below.**
 
+## [Unreleased]
+
+### Added
+
+- **YouTube captions written by a person are used as the transcript.** No audio is downloaded and
+  no whisper backend is needed; on two real videos the captions took 3-4 seconds where
+  transcription had taken 57 and 81. Automatic captions, captions in another language than the
+  one YouTube says is spoken, and captions that cover too little of the video are not used, and
+  any failure falls back to transcribing. When YouTube names no language, a single track is
+  assumed to be the original.
+  `--no-captions` turns it off for a run. Such entries have `backend: "youtube-captions"` and
+  `model: null`, always cache their timestamps, and skip transcript correction.
+- **Templates can ask for frames**: `frames: on` in a template's frontmatter. The built-in
+  templates are unchanged.
+
+### Changed
+
+- Suggested digest models: Codex `GPT-6.1 Terra` (was `GPT-5.6 Terra`); the local example is
+  `ollama:gemma4:26b` (was `ollama:llama3.2`).
+- A transcription that falls back from captions asks yt-dlp for the video's details once, not twice.
+
+### Fixed
+
+- `--force` left the previous run's `transcript.srt` / `.vtt` / `segments.json` in the cache entry,
+  and a later `--format` request returned subtitles that did not match the new transcript.
+
 ## [1.2.0] - 2026-12-22
 
 Less for the agent to load and run, and visible progress on long transcriptions.

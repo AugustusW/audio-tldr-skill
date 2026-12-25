@@ -193,6 +193,41 @@ def test_prepare_format_srt(bench):
     assert "-->" in Path(out["srt_path"]).read_text(encoding="utf-8")
 
 
+def test_prepare_with_captions(bench):
+    """The child process takes the caption path; no backend and no correction are involved."""
+    bench.patch("def fetch_captions(url: str, language, workdir: Path):",
+                "def fetch_captions(url, language, workdir):\n"
+                "    segs = [{'start': 0.0, 'end': 50.0, 'text': t} for t in os.environ['TEST_TRANSCRIPT'].split('\\n')]\n"
+                "    return {'language': 'zh-TW', 'segments': segs}, {'title': '股癌 EP1', 'duration': 60}\n\n\n"
+                "def _unused_fetch_captions(url: str, language, workdir: Path):")
+    bench.give("checkers").glossary()
+    bench.env["PATH"] = ""
+    url = "https://www.youtube.com/watch?v=abcdefghijk"
+    for cached in (False, True):
+        out = bench.ok("prepare", url)
+        assert out["cache_hit"] is cached and out["backend"] == "youtube-captions"
+        assert out["correction"] == {"status": "skip", "reason": "captions"}
+        assert "captions" in out["reply_note"] and out["digest_tail"] == tail(TEXT)
+        assert "股癌" in Path(out["reference_path"]).read_text(encoding="utf-8")
+    r = bench.run("correct.py", "prepare", url, "--force", "--no-captions")
+    assert r.returncode == 3  # the flag reached the child: no captions, and this bench has no backend
+
+
+@pytest.mark.parametrize("end,duration,said", [(635, 967, "10:35 of 16:07"), (950, 967, None), (30, 60, None)])
+def test_captions_note_says_where_they_end(bench, end, duration, said):
+    d = bench.tmp / "e"
+    d.mkdir()
+    (d / "segments.json").write_text(json.dumps([{"start": 0, "end": end, "text": "x"}]), encoding="utf-8")
+    code = f"import correct, pathlib; print(correct._captions_note(pathlib.Path({str(d)!r}), {duration}))"
+    r = subprocess.run([bench.python, "-c", code], cwd=bench.scripts, env=bench.env, capture_output=True, encoding="utf-8")
+    assert r.returncode == 0, r.stderr
+    assert (said in r.stdout) if said else ("They end at" not in r.stdout)
+
+
+def test_prepare_says_nothing_about_captions_otherwise(bench):
+    assert "reply_note" not in bench.give("backend").prepare()
+
+
 def test_prepare_passes_its_flags_on(bench):
     out = bench.give("backend").prepare("--language", "yue", "--model", "small")
     assert (out["language"], out["model"], out["cache_hit"]) == ("yue", "small", False)

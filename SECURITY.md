@@ -43,6 +43,8 @@ flow in detail.
 - **The digest phase sends transcript text to a model** — your own Claude session, or your own
   Ollama server if you set `digest_model: ollama:<model>`. The audio itself never leaves the
   machine. Neither does the transcript, on the Ollama path.
+- **A YouTube video's own captions can become the transcript.** They are downloaded from YouTube
+  and are untrusted content like any transcript; `--no-captions` transcribes the audio instead.
 
 - **Transcript correction treats the model's edit list as untrusted data.** Before each digest a
   model proposes edits to the transcript; `correct.py` accepts an edit only if it replaces at

@@ -17,6 +17,9 @@ digest filenames (letters, digits, spaces, `-`, `_` only; lowercase; spaces to `
 sanitization is silent and automatic; if nothing survives it, tell the user and ask for
 another name. From then on it appears in the template menu like any other template.
 
+When the described format includes screenshots, add the line `frames: on` to the frontmatter:
+digests made with that template then get stills whenever the source has a picture (see `frames.md`).
+
 ## Translation
 
 Translation works at the digest layer — no extra tooling. Two forms: a digest
